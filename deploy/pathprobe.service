@@ -1,0 +1,35 @@
+# STUB -- Phase 2/4 (scheduler + uploader). Not wired up yet.
+#
+# Planned: run `pathprobe` on a schedule via probe/scheduler.py and
+# ship results via probe/uploader.py, as a long-running systemd
+# service on the Linux probe host.
+#
+# CAP_NET_RAW is granted directly to the binary via AmbientCapabilities
+# instead of running as root, since raw-socket access (send/sniff) is
+# the only privileged thing this process does.
+#
+# Not enabled or installed by anything in this repo yet -- copy to
+# /etc/systemd/system/pathprobe.service and `systemctl enable --now
+# pathprobe` only once scheduler.py/uploader.py are actually implemented.
+
+[Unit]
+Description=pathprobe scheduled probe runner (STUB - not implemented)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# TODO(Phase 2): point at scheduler.py once it exists, e.g.:
+#   ExecStart=/opt/pathprobe/.venv/bin/python -m probe.scheduler --config /etc/pathprobe/config.yml
+ExecStart=/bin/false
+Restart=on-failure
+RestartSec=5s
+
+# Raw sockets without full root.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+User=pathprobe
+
+[Install]
+WantedBy=multi-user.target
