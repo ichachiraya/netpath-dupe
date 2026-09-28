@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pathprobe"
+version = "0.1.0"
+description = "Multi-flow TCP SYN traceroute that maps ECMP paths and flags mid-hop ICMP rate limiting"
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = [
+    "scapy>=2.5.0",
+]
+
+[project.scripts]
+pathprobe = "probe.__main__:main"
+
+[tool.setuptools]
+packages = ["probe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

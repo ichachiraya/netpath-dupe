@@ -1,0 +1,114 @@
+# pathprobe
+
+Multi-flow TCP SYN traceroute. Sends SYN probes to a destination port
+at increasing TTLs, across several flows with different source ports,
+and merges the results into one path graph -- so you can see ECMP
+branches (different flows taking different routers) instead of just
+one flow's serial hop list. Also flags hops whose loss pattern looks
+like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
+
+Phase 1 (this repo, right now): the `probe` CLI itself. Everything
+else in the tree (`server/`, `probe/scheduler.py`, `probe/storage.py`,
+`probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
+docstring/comments in each for what's planned.
+
+## Install
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt   # scapy + pytest
+pip install -e .
+```
+
+Requires Python >= 3.10.
+
+## Usage
+
+```sh
+sudo pathprobe <dst> [--port 443] [--flows 3] [--probes-per-hop 3]
+               [--max-ttl 30] [--timeout 1.0] [--delay 0.2]
+               [--sport-base N] [--json] [--i-know-what-im-doing]
+```
+
+Examples:
+
+```sh
+sudo pathprobe 1.1.1.1 --port 443
+sudo pathprobe example.com --port 80 --flows 4 --probes-per-hop 5 --json
+```
+
+Or without installing the entry point: `sudo .venv/bin/python -m probe <dst> ...`
+
+## Why sudo
+
+pathprobe crafts raw TCP SYN packets with custom TTLs and sniffs raw
+ICMP/TCP replies with Scapy. That needs raw-socket access on both
+macOS (via BPF devices, `/dev/bpf*`) and Linux (`CAP_NET_RAW`), which
+in practice means running as root. The CLI checks `os.geteuid()` up
+front and refuses to run without it, printing the exact `sudo`
+command to re-run.
+
+Everything *except* `probe/tracer.py`, `probe/multipath.py`'s network
+call, and `probe/__main__.py` is pure Python with no I/O, and the test
+suite (`pytest`, no sudo) covers exactly that pure part: packet
+encoding/classification, stats aggregation, and multi-flow graph
+merging.
+
+## Safety
+
+Default rates are deliberately conservative: `--delay 0.2` between
+probe sends. `--flows` is capped at 16 and `--probes-per-hop` at 10
+unless you pass `--i-know-what-im-doing`. This is a diagnostic tool
+for paths you're authorized to probe (your own network, a lab, a
+service you operate or have permission to test) -- it is not built or
+intended for scanning infrastructure you don't control.
+
+## How probing works
+
+- One **flow** = one constant 5-tuple (src ip, sport, dst ip, dport,
+  proto). TTL is stepped 1..`--max-ttl` within that flow, sending
+  `--probes-per-hop` SYNs at each TTL.
+- Every probe's TTL and index-within-hop are encoded into the TCP
+  **seq** field: `seq = base_seq + (ttl << 8) + idx` (see the comment
+  in `probe/packets.py` for the full reasoning). This lets us decode
+  exactly which probe any reply belongs to, instead of trusting reply
+  ordering or Scapy's built-in loose answer-matching.
+- Replies are classified as: ICMP type 11 (time exceeded) = an
+  intermediate hop; a direct SYN-ACK from the destination = reached,
+  port open (we send a RST to close it out); a direct RST from the
+  destination = reached, port closed; ICMP type 3 = unreachable. The
+  flow stops as soon as the destination replies.
+- ICMP error replies are matched **only** via their quoted
+  IPerror/TCPerror headers (quoted dst/sport/dport/seq must match our
+  probe exactly) -- never via Scapy's automatic answer matching, which
+  is too loose to trust under concurrent flows.
+- Multiple flows (`--flows`, each with a distinct source port) get
+  merged into a `PathGraph`: nodes are responder IPs (or, for a
+  timed-out hop, a placeholder scoped to that flow -- we never assume
+  two different flows' timeouts are the same router), edges are
+  consecutive hops, and each edge records which flows' sports crossed
+  it. That's what makes ECMP visible: two flows sharing early/late
+  hops but taking different routers in the middle show up as a
+  diverge/rejoin in the graph.
+
+## Kernel auto-RST behaviour (read this before you're confused by results)
+
+pathprobe sends raw SYN packets that the local kernel's own TCP stack
+doesn't know about (no matching socket). When a SYN-ACK comes back
+from the destination, **the kernel itself will typically also send a
+RST** for that same connection, because as far as it's concerned an
+unsolicited SYN-ACK arrived. This happens independently of the RST
+pathprobe sends itself once it classifies the reply. Both racing to
+send a RST to the same peer is harmless and expected -- it's simply
+why you may see two RSTs on the wire if you tcpdump this. On Linux you
+can suppress the kernel's copy with an `iptables -A OUTPUT -p tcp
+--tcp-flags RST RST -j DROP` rule scoped to your probe's source port,
+but it isn't necessary for pathprobe to work correctly.
+
+## Lab
+
+`lab/` has a full Cisco IOSv + Linux GNS3/EVE-NG topology
+(`linux-probe -> R1 -> {R2, R3} -> R4 -> linux-server`, OSPF ECMP) to
+exercise multipath probing and the rate-limit heuristic end to end.
+See `lab/README.md`.
