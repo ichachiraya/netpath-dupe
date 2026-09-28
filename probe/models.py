@@ -1,0 +1,114 @@
+"""Data model for pathprobe results.
+
+Everything here is a plain dataclass. No network I/O and no Scapy
+imports happen in this module, so the whole result tree can be built
+and serialized in unit tests without root privileges.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+
+@dataclass
+class ProbeReply:
+    """One probe's outcome: either a matched reply or a timeout.
+
+    ttl/idx identify which probe this is (see packets.encode_seq).
+    reply_type is one of: "hop", "unreachable", "dest_synack",
+    "dest_rst", "timeout".
+    """
+
+    ttl: int
+    idx: int
+    reply_type: str
+    responder_ip: Optional[str] = None
+    rtt_ms: Optional[float] = None
+    icmp_type: Optional[int] = None
+    icmp_code: Optional[int] = None
+
+
+@dataclass
+class HopStats:
+    """Aggregated stats for all probes sent at a single TTL, in one flow."""
+
+    ttl: int
+    probes_sent: int
+    probes_received: int
+    responder_ip: Optional[str] = None
+    # Every distinct IP seen replying at this TTL. Usually one, but
+    # per-packet load balancing (rare) can show more than one.
+    distinct_responders: List[str] = field(default_factory=list)
+    rtt_min_ms: Optional[float] = None
+    rtt_avg_ms: Optional[float] = None
+    rtt_max_ms: Optional[float] = None
+    loss_pct: float = 0.0
+    # Set by stats.flag_rate_limited_hops(): partial loss here that
+    # does not propagate to later hops usually means the router is
+    # rate-limiting its own ICMP generation, not dropping traffic.
+    likely_rate_limited: bool = False
+
+
+@dataclass
+class FlowResult:
+    """The result of tracing one flow (one constant 5-tuple)."""
+
+    sport: int
+    dport: int
+    dst_ip: str
+    base_seq: int
+    hops: List[HopStats] = field(default_factory=list)
+    reached_destination: bool = False
+    # "dest_synack" (open port) or "dest_rst" (closed port), else None.
+    dest_reply_type: Optional[str] = None
+
+
+@dataclass
+class GraphNode:
+    """A node in the merged path graph: a responder IP, or an unknown hop."""
+
+    id: str
+    ip: Optional[str]
+    is_source: bool = False
+    is_destination: bool = False
+
+
+@dataclass
+class GraphEdge:
+    """A directed edge between two consecutive hops, tagged with the
+    sports of every flow observed to traverse it."""
+
+    src: str
+    dst: str
+    flows: List[int] = field(default_factory=list)
+
+
+@dataclass
+class PathGraph:
+    """Merged view of all flows: nodes are responder IPs (or per-flow
+    "unknown hop" placeholders), edges record which flows used them."""
+
+    nodes: List[GraphNode] = field(default_factory=list)
+    edges: List[GraphEdge] = field(default_factory=list)
+
+
+@dataclass
+class TraceResult:
+    """Top-level result of a full pathprobe run."""
+
+    timestamp: str
+    src: str
+    dst: str
+    dst_input: str
+    port: int
+    flows: List[FlowResult]
+    graph: PathGraph
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
