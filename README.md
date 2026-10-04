@@ -69,11 +69,17 @@ intended for scanning infrastructure you don't control.
 - One **flow** = one constant 5-tuple (src ip, sport, dst ip, dport,
   proto). TTL is stepped 1..`--max-ttl` within that flow, sending
   `--probes-per-hop` SYNs at each TTL.
-- Every probe's TTL and index-within-hop are encoded into the TCP
-  **seq** field: `seq = base_seq + (ttl << 8) + idx` (see the comment
-  in `probe/packets.py` for the full reasoning). This lets us decode
-  exactly which probe any reply belongs to, instead of trusting reply
-  ordering or Scapy's built-in loose answer-matching.
+- Every probe in a flow uses the **same TCP seq** (a random ISN per
+  flow), so to the network each probe looks like a retransmit of one
+  SYN. Stateful NATs/firewalls (seen behind a mobile hotspot) drop a
+  second SYN on the same 5-tuple if its seq changes.
+- Each probe's TTL and index-within-hop are encoded into the **IPv4
+  Identification** field instead: `ip_id = base_id + ttl * 16 + idx`
+  (see the comment in `probe/packets.py` for the full reasoning).
+  ICMP errors quote our IP header, so we decode exactly which probe
+  a hop is answering. Destination SYN-ACK/RST replies don't echo the
+  IP ID; they're matched by `ack == ISN + 1` and attributed to the
+  TTL being probed (probing is sequential).
 - Replies are classified as: ICMP type 11 (time exceeded) = an
   intermediate hop; a direct SYN-ACK from the destination = reached,
   port open (we send a RST to close it out); a direct RST from the
@@ -81,7 +87,8 @@ intended for scanning infrastructure you don't control.
   flow stops as soon as the destination replies.
 - ICMP error replies are matched **only** via their quoted
   IPerror/TCPerror headers (quoted dst/sport/dport/seq must match our
-  probe exactly) -- never via Scapy's automatic answer matching, which
+  probe exactly, and the quoted IP ID must decode to a probe we sent)
+  -- never via Scapy's automatic answer matching, which
   is too loose to trust under concurrent flows.
 - Multiple flows (`--flows`, each with a distinct source port) get
   merged into a `PathGraph`: nodes are responder IPs (or, for a

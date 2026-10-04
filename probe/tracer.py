@@ -19,7 +19,7 @@ from typing import List
 from scapy.sendrecv import AsyncSniffer, send
 
 from probe.models import FlowResult, HopStats, ProbeReply
-from probe.packets import build_probe, build_rst, classify_reply, encode_seq, new_base_seq
+from probe.packets import build_probe, build_rst, classify_reply, new_base_ip_id, new_isn
 from probe.stats import build_hop_stats, flag_rate_limited_hops
 
 # Reply types that mean "this probe reached the destination host itself".
@@ -30,7 +30,8 @@ def _probe_one_ttl(
     dst_ip: str,
     dport: int,
     sport: int,
-    base_seq: int,
+    isn: int,
+    base_id: int,
     ttl: int,
     probes_per_hop: int,
     timeout: float,
@@ -52,7 +53,7 @@ def _probe_one_ttl(
 
     sent_times = {}
     for idx in range(probes_per_hop):
-        pkt = build_probe(dst_ip, dport, sport, ttl, idx, base_seq)
+        pkt = build_probe(dst_ip, dport, sport, ttl, idx, isn, base_id)
         sent_times[idx] = time.time()
         send(pkt, verbose=False)
         if idx < probes_per_hop - 1:
@@ -64,9 +65,19 @@ def _probe_one_ttl(
 
     replies_by_idx = {}
     for pkt in captured:
-        classified = classify_reply(pkt, dst_ip, sport, dport, base_seq)
+        classified = classify_reply(pkt, dst_ip, sport, dport, isn, base_id, ttl)
         if classified is None:
             continue
+        if classified.idx is None:
+            # Destination reply: every probe has the same seq and the
+            # reply doesn't echo our IP ID, so pin it to the earliest
+            # still-unanswered probe that was sent before it arrived.
+            classified.idx = next(
+                (i for i in sorted(sent_times) if i not in replies_by_idx and sent_times[i] <= float(pkt.time)),
+                None,
+            )
+            if classified.idx is None:
+                continue
         if classified.ttl != ttl or classified.idx not in sent_times:
             continue
         if classified.idx in replies_by_idx:
@@ -101,14 +112,17 @@ def run_flow(
     README for the kernel's own auto-RST behaviour).
     """
     rng = rng or random.Random()
-    base_seq = new_base_seq(rng)
+    # One ISN for the whole flow, so every probe looks like a retransmit
+    # of the same SYN to stateful firewalls (see packets.py).
+    isn = new_isn(rng)
+    base_id = new_base_ip_id(rng)
 
     hops: List[HopStats] = []
     reached = False
     dest_reply_type = None
 
     for ttl in range(1, max_ttl + 1):
-        replies = _probe_one_ttl(dst_ip, dport, sport, base_seq, ttl, probes_per_hop, timeout, delay)
+        replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, delay)
         hop = build_hop_stats(ttl, replies, probes_per_hop)
         hops.append(hop)
 
@@ -117,11 +131,10 @@ def run_flow(
             reached = True
             dest_reply_type = dest_reply.reply_type
             if dest_reply_type == "dest_synack":
-                # The destination's SYN-ACK acked our_seq + 1, so that
+                # The destination's SYN-ACK acked isn + 1, so that
                 # value is what it now expects as our next seq -- use
                 # it as the RST's seq so the reset lands in-window.
-                our_seq = encode_seq(base_seq, ttl, dest_reply.idx)
-                rst = build_rst(dst_ip, dport, sport, seq=(our_seq + 1) & 0xFFFFFFFF, ack=0)
+                rst = build_rst(dst_ip, dport, sport, seq=(isn + 1) & 0xFFFFFFFF, ack=0)
                 send(rst, verbose=False)
             break
 
@@ -129,7 +142,8 @@ def run_flow(
         sport=sport,
         dport=dport,
         dst_ip=dst_ip,
-        base_seq=base_seq,
+        isn=isn,
+        base_ip_id=base_id,
         hops=hops,
         reached_destination=reached,
         dest_reply_type=dest_reply_type,

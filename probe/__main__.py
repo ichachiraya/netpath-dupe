@@ -18,6 +18,7 @@ import sys
 
 from probe.models import TraceResult
 from probe.multipath import run_multipath
+from probe.packets import MAX_PROBE_IDX
 
 # Rate-safety caps (see README "safety" section). --i-know-what-im-doing
 # bypasses them for people who understand the blast radius of a wider scan.
@@ -53,6 +54,11 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def _apply_safety_caps(args: argparse.Namespace) -> None:
+    # Hard limit, not a safety cap: the probe index is packed into 4 bits
+    # of the IP ID (see packets.encode_ip_id), so no override can lift it.
+    if args.probes_per_hop > MAX_PROBE_IDX + 1:
+        print(f"error: --probes-per-hop cannot exceed {MAX_PROBE_IDX + 1}", file=sys.stderr)
+        sys.exit(1)
     if args.i_know_what_im_doing:
         return
     if args.flows > MAX_SAFE_FLOWS:

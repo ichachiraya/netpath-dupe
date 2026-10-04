@@ -1,0 +1,46 @@
+# CLAUDE.md
+
+Notes for working on pathprobe. See README.md for usage.
+
+## Technical design
+
+- A **flow** is one constant 5-tuple (src ip, sport, dst ip, dport, TCP).
+  Each flow steps TTL 1..max_ttl, sending a few SYN probes per TTL. Flows
+  differ only by source port, to expose ECMP paths.
+- **Design rule: probes must look like what a normal TCP stack would send.**
+  Within one flow, sport, dport AND seq (the ISN) stay the same for every
+  TTL and every probe. The ISN is random per flow. Only the IP TTL and the
+  IP ID change between probes.
+  - Why: behind an iPhone hotspot / mobile carrier, a stateful NAT/firewall
+    remembered the ISN of the first SYN on a 5-tuple and dropped any later
+    SYN with a different seq. A SYN with the same seq looks like a normal
+    retransmit and passes. When the probe ID was in the seq, only hop 1
+    ever answered.
+- **The probe ID is in the IPv4 Identification field:**
+  `ip_id = base_id + ttl * 16 + idx` (random `base_id` per flow, idx 0-15,
+  always fits in 16 bits without wrapping). Helpers: `encode_ip_id` /
+  `decode_ip_id` in `probe/packets.py`. `--probes-per-hop` is therefore
+  hard-limited to 16.
+- **Matching ICMP errors** (time exceeded / unreachable): the quoted dst IP,
+  sport and dport must match, the quoted seq must equal the flow's ISN,
+  and the quoted IP ID must decode to a valid (ttl, idx).
+- **Matching destination replies** (SYN-ACK / RST): they don't echo our IP
+  ID, so they're matched by ports and `ack == ISN + 1`, attributed to the
+  TTL currently being probed (probing is sequential, one TTL at a time),
+  and given the idx of the earliest unanswered probe sent before the reply
+  arrived.
+- Each run picks fresh random source ports (unless `--sport-base` is
+  given), so firewall state left over from earlier runs can't collide.
+- Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`
+  and `multipath.build_graph()` are pure and tested without root.
+  Never run anything with sudo from an automated session.
+
+## Known limitations
+
+- Some NATs / traffic normalizers rewrite or zero the IP ID. Then the
+  quoted ID won't decode and those hops show as timeouts. Fallback idea:
+  since probing is sequential, match ICMP replies by timing (TTL being
+  probed + send times) instead of IP ID.
+- IPv6 has no IP ID field in its base header, so this encoding is
+  IPv4-only. IPv6 support would need a different probe ID (e.g. flow
+  label, or timing).

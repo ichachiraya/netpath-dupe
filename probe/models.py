@@ -17,13 +17,15 @@ from typing import List, Optional
 class ProbeReply:
     """One probe's outcome: either a matched reply or a timeout.
 
-    ttl/idx identify which probe this is (see packets.encode_seq).
+    ttl/idx identify which probe this is (see packets.encode_ip_id).
     reply_type is one of: "hop", "unreachable", "dest_synack",
     "dest_rst", "timeout".
     """
 
     ttl: int
-    idx: int
+    # None only briefly, for a destination reply fresh out of
+    # packets.classify_reply(); tracer.py fills it in from send timing.
+    idx: Optional[int]
     reply_type: str
     responder_ip: Optional[str] = None
     rtt_ms: Optional[float] = None
@@ -59,7 +61,10 @@ class FlowResult:
     sport: int
     dport: int
     dst_ip: str
-    base_seq: int
+    # Constant TCP seq used by every probe in this flow (see packets.py).
+    isn: int
+    # Per-flow base for the IP ID probe encoding (see packets.encode_ip_id).
+    base_ip_id: int
     hops: List[HopStats] = field(default_factory=list)
     reached_destination: bool = False
     # "dest_synack" (open port) or "dest_rst" (closed port), else None.
