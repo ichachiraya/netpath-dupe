@@ -12,6 +12,24 @@ else in the tree (`server/`, `probe/scheduler.py`, `probe/storage.py`,
 `probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
 docstring/comments in each for what's planned.
 
+## Status
+
+Phase 1 has been run against real networks:
+
+- **macOS, home network -> 1.1.1.1**: ECMP found past the home router.
+- **iPhone hotspot / mobile carrier**: only hop 1 answered while the probe ID
+  lived in the TCP seq. Fixed by keeping the ISN constant per flow and
+  moving the probe ID into the IPv4 ID (commit `211cccf`).
+- **Linux, 2026-10-08 -> 8.8.8.8:443** (1 probe/hop, TTL 1-8, runs
+  saved under `log/`, which is gitignored): 4-flow and 16-flow runs.
+  ECMP shows up at TTL 2 (2 routers), TTL 3 (4), TTL 4 (4) and again
+  inside Google at TTL 7-8. The 16-flow graph has 34-35 nodes / 43-45
+  edges. Re-running with the same `--sport-base` sent each flow down
+  the same path, so the per-flow hashing is stable. TTL 4 times out on
+  a few flows, and *which* flows time out changes between runs, so it
+  looks like ICMP rate limiting, not a fixed hole. No run got past
+  TTL 8 to the destination, so the SYN-ACK/RST path is untested on Linux.
+
 ## Install
 
 ```sh
