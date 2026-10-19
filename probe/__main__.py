@@ -13,9 +13,11 @@ import datetime
 import json
 import os
 import random
+import signal
 import socket
 import sys
 
+from probe import tracer
 from probe.models import TraceResult
 from probe.multipath import run_multipath
 from probe.packets import MAX_PROBE_IDX
@@ -98,6 +100,13 @@ def _require_root() -> None:
         sys.exit(1)
 
 
+def _on_sigint(signum, frame) -> None:
+    # Scapy's send() swallows KeyboardInterrupt, so also set a flag the
+    # tracer checks after every send (see tracer.STOP).
+    tracer.STOP.set()
+    raise KeyboardInterrupt
+
+
 def _print_text(result: TraceResult) -> None:
     print(f"pathprobe -> {result.dst_input} ({result.dst}) port {result.port}  [{len(result.flows)} flow(s)]")
     for flow in result.flows:
@@ -125,16 +134,21 @@ def main(argv=None) -> None:
     src_ip = _local_src_ip(dst_ip, args.port)
     sport_base = args.sport_base if args.sport_base is not None else random.randint(20000, 60000)
 
-    flows, graph = run_multipath(
-        dst_ip=dst_ip,
-        dport=args.port,
-        flows=args.flows,
-        probes_per_hop=args.probes_per_hop,
-        max_ttl=args.max_ttl,
-        timeout=args.timeout,
-        delay=args.delay,
-        sport_base=sport_base,
-    )
+    signal.signal(signal.SIGINT, _on_sigint)
+    try:
+        flows, graph = run_multipath(
+            dst_ip=dst_ip,
+            dport=args.port,
+            flows=args.flows,
+            probes_per_hop=args.probes_per_hop,
+            max_ttl=args.max_ttl,
+            timeout=args.timeout,
+            delay=args.delay,
+            sport_base=sport_base,
+        )
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
 
     result = TraceResult(
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),

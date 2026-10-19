@@ -13,8 +13,9 @@ Linux.
 from __future__ import annotations
 
 import random
+import threading
 import time
-from typing import List
+from typing import Callable, Dict, List
 
 from scapy.sendrecv import AsyncSniffer, send
 
@@ -25,44 +26,48 @@ from probe.stats import build_hop_stats, flag_rate_limited_hops
 # Reply types that mean "this probe reached the destination host itself".
 DEST_REPLY_TYPES = ("dest_synack", "dest_rst")
 
+# How often to re-check captured replies while waiting out a TTL.
+POLL_INTERVAL = 0.015
 
-def _probe_one_ttl(
-    dst_ip: str,
-    dport: int,
-    sport: int,
-    isn: int,
-    base_id: int,
-    ttl: int,
-    probes_per_hop: int,
+# Set by the CLI's SIGINT handler. Scapy's send() catches and swallows
+# KeyboardInterrupt, so a Ctrl+C that lands mid-send would be lost; we
+# re-check this flag after every send and while waiting for replies.
+STOP = threading.Event()
+
+
+def _raise_if_stopped() -> None:
+    if STOP.is_set():
+        raise KeyboardInterrupt
+
+
+def _wait_until(
+    done: Callable[[], bool],
     timeout: float,
-    delay: float,
-) -> List[ProbeReply]:
-    """Send probes_per_hop SYN probes at a fixed TTL and collect replies.
+    poll_interval: float = POLL_INTERVAL,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Poll done() until it returns True or `timeout` seconds pass.
 
-    One AsyncSniffer runs for the whole batch (covering all probes at
-    this TTL plus the final timeout window) instead of one sniffer per
-    probe -- cheaper, and it naturally captures ICMP/TCP replies that
-    arrive slightly out of order.
+    Returns True if done() became true, False on timeout. clock/sleep
+    are injectable so this is testable without real waiting.
     """
-    # Only capture ICMP (from any hop) or TCP from the destination
-    # itself, to keep the capture buffer small and relevant.
-    bpf_filter = f"icmp or (tcp and host {dst_ip})"
-    sniffer = AsyncSniffer(filter=bpf_filter, store=True)
-    sniffer.start()
-    time.sleep(0.05)  # give the sniffer a moment to actually attach
+    deadline = clock() + timeout
+    while True:
+        if done():
+            return True
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        sleep(min(poll_interval, remaining))
 
-    sent_times = {}
-    for idx in range(probes_per_hop):
-        pkt = build_probe(dst_ip, dport, sport, ttl, idx, isn, base_id)
-        sent_times[idx] = time.time()
-        send(pkt, verbose=False)
-        if idx < probes_per_hop - 1:
-            time.sleep(delay)
 
-    time.sleep(timeout)
-    sniffer.stop()
-    captured = sniffer.results or []
+def _match_replies(captured, dst_ip, dport, sport, isn, base_id, ttl, sent_times) -> Dict[int, ProbeReply]:
+    """Match captured packets to the probes sent at this TTL.
 
+    Returns {idx: ProbeReply} with at most one (the first) reply per
+    probe. Pure: works on any list of packets, captured or built.
+    """
     replies_by_idx = {}
     for pkt in captured:
         classified = classify_reply(pkt, dst_ip, sport, dport, isn, base_id, ttl)
@@ -84,6 +89,60 @@ def _probe_one_ttl(
             continue  # keep the first (fastest) reply for this idx
         classified.rtt_ms = (float(pkt.time) - sent_times[classified.idx]) * 1000.0
         replies_by_idx[classified.idx] = classified
+    return replies_by_idx
+
+
+def _probe_one_ttl(
+    dst_ip: str,
+    dport: int,
+    sport: int,
+    isn: int,
+    base_id: int,
+    ttl: int,
+    probes_per_hop: int,
+    timeout: float,
+    delay: float,
+) -> List[ProbeReply]:
+    """Send probes_per_hop SYN probes at a fixed TTL and collect replies.
+
+    One AsyncSniffer runs for the whole batch (covering all probes at
+    this TTL plus the wait for replies) instead of one sniffer per
+    probe -- cheaper, and it naturally captures ICMP/TCP replies that
+    arrive slightly out of order. After the last send we wait until
+    every probe has a matched reply or `timeout` passes, whichever
+    comes first.
+    """
+    # Only capture ICMP (from any hop) or TCP from the destination
+    # itself, to keep the capture buffer small and relevant.
+    bpf_filter = f"icmp or (tcp and host {dst_ip})"
+    # Collect packets ourselves via prn: sniffer.results is only filled
+    # in after stop(), and we need to look at replies while waiting.
+    captured = []
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append)
+    sniffer.start()
+    sent_times = {}
+    try:
+        time.sleep(0.05)  # give the sniffer a moment to actually attach
+
+        for idx in range(probes_per_hop):
+            pkt = build_probe(dst_ip, dport, sport, ttl, idx, isn, base_id)
+            sent_times[idx] = time.time()
+            send(pkt, verbose=False)
+            _raise_if_stopped()
+            if idx < probes_per_hop - 1:
+                time.sleep(delay)
+
+        def all_answered() -> bool:
+            _raise_if_stopped()
+            matched = _match_replies(list(captured), dst_ip, dport, sport, isn, base_id, ttl, sent_times)
+            return len(matched) == probes_per_hop
+
+        _wait_until(all_answered, timeout)
+    finally:
+        if sniffer.running:
+            sniffer.stop()
+
+    replies_by_idx = _match_replies(captured, dst_ip, dport, sport, isn, base_id, ttl, sent_times)
 
     replies = []
     for idx in range(probes_per_hop):
@@ -136,6 +195,7 @@ def run_flow(
                 # it as the RST's seq so the reset lands in-window.
                 rst = build_rst(dst_ip, dport, sport, seq=(isn + 1) & 0xFFFFFFFF, ack=0)
                 send(rst, verbose=False)
+                _raise_if_stopped()
             break
 
     flow = FlowResult(
