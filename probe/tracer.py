@@ -62,6 +62,35 @@ def _wait_until(
         sleep(min(poll_interval, remaining))
 
 
+class _SendPacer:
+    """Keeps at least `delay` seconds between consecutive probe sends.
+
+    One pacer lives for a whole flow, so the spacing also holds across
+    TTLs (e.g. with --probes-per-hop 1). clock/sleep are injectable for
+    tests.
+    """
+
+    def __init__(
+        self,
+        delay: float,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.delay = delay
+        self._clock = clock
+        self._sleep = sleep
+        self._last_send = None
+
+    def wait(self) -> None:
+        """Sleep until `delay` has passed since the previous send, then
+        record now as the time of this send."""
+        if self._last_send is not None:
+            remaining = self._last_send + self.delay - self._clock()
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_send = self._clock()
+
+
 def _match_replies(captured, dst_ip, dport, sport, isn, base_id, ttl, sent_times) -> Dict[int, ProbeReply]:
     """Match captured packets to the probes sent at this TTL.
 
@@ -101,7 +130,7 @@ def _probe_one_ttl(
     ttl: int,
     probes_per_hop: int,
     timeout: float,
-    delay: float,
+    pacer: _SendPacer,
 ) -> List[ProbeReply]:
     """Send probes_per_hop SYN probes at a fixed TTL and collect replies.
 
@@ -126,11 +155,10 @@ def _probe_one_ttl(
 
         for idx in range(probes_per_hop):
             pkt = build_probe(dst_ip, dport, sport, ttl, idx, isn, base_id)
+            pacer.wait()
             sent_times[idx] = time.time()
             send(pkt, verbose=False)
             _raise_if_stopped()
-            if idx < probes_per_hop - 1:
-                time.sleep(delay)
 
         def all_answered() -> bool:
             _raise_if_stopped()
@@ -175,13 +203,14 @@ def run_flow(
     # of the same SYN to stateful firewalls (see packets.py).
     isn = new_isn(rng)
     base_id = new_base_ip_id(rng)
+    pacer = _SendPacer(delay)
 
     hops: List[HopStats] = []
     reached = False
     dest_reply_type = None
 
     for ttl in range(1, max_ttl + 1):
-        replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, delay)
+        replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, pacer)
         hop = build_hop_stats(ttl, replies, probes_per_hop)
         hops.append(hop)
 

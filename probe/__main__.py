@@ -39,7 +39,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--probes-per-hop", type=int, default=3, help="Probes sent per TTL per flow (default: 3)")
     p.add_argument("--max-ttl", type=int, default=30, help="Maximum TTL to probe (default: 30)")
     p.add_argument("--timeout", type=float, default=1.0, help="Seconds to wait for replies per hop (default: 1.0)")
-    p.add_argument("--delay", type=float, default=0.2, help="Seconds between individual probe sends (default: 0.2)")
+    p.add_argument("--delay", type=float, default=0.05, help="Minimum seconds between probe sends, across TTLs too (default: 0.05)")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary")
     p.add_argument(
         "--sport-base",

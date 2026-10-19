@@ -1,7 +1,7 @@
 """Tests for the pure helpers in probe/tracer.py.
 
-Only _wait_until and _match_replies are tested here: they take plain
-callables / in-memory Scapy packets, so no sockets, no sniffing, no
+Only _wait_until, _SendPacer and _match_replies are tested here: they
+take plain callables / in-memory Scapy packets, so no sockets, no sniffing, no
 root required.
 """
 
@@ -120,3 +120,33 @@ def test_raise_if_stopped():
             _raise_if_stopped()
     finally:
         tracer.STOP.clear()
+
+
+def test_send_pacer_first_send_does_not_wait():
+    fc = FakeClock()
+    pacer = tracer._SendPacer(0.05, clock=fc.clock, sleep=fc.sleep)
+    pacer.wait()
+    assert fc.sleeps == []
+
+
+def test_send_pacer_spaces_back_to_back_sends():
+    fc = FakeClock()
+    pacer = tracer._SendPacer(0.05, clock=fc.clock, sleep=fc.sleep)
+    send_times = []
+    for _ in range(3):
+        pacer.wait()
+        send_times.append(fc.now)
+    assert send_times == pytest.approx([0.0, 0.05, 0.10])
+
+
+def test_send_pacer_counts_time_already_spent_waiting():
+    # e.g. the previous TTL's reply wait already took longer than delay
+    fc = FakeClock()
+    pacer = tracer._SendPacer(0.05, clock=fc.clock, sleep=fc.sleep)
+    pacer.wait()
+    fc.now += 0.03
+    pacer.wait()
+    assert fc.sleeps == [pytest.approx(0.02)]
+    fc.now += 0.2
+    pacer.wait()
+    assert len(fc.sleeps) == 1  # no extra sleep once delay has passed

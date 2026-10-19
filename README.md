@@ -45,7 +45,7 @@ Requires Python >= 3.10.
 
 ```sh
 sudo .venv/bin/pathprobe <dst> [--port 443] [--flows 3] [--probes-per-hop 3]
-                         [--max-ttl 30] [--timeout 1.0] [--delay 0.2]
+                         [--max-ttl 30] [--timeout 1.0] [--delay 0.05]
                          [--sport-base N] [--json] [--i-know-what-im-doing]
 ```
 
@@ -77,8 +77,9 @@ merging.
 
 ## Safety
 
-Default rates are deliberately conservative: `--delay 0.2` between
-probe sends. `--flows` is capped at 16 and `--probes-per-hop` at 10
+Default rates are deliberately conservative: `--delay 0.05` keeps at
+least 50 ms between every probe send, across TTLs too, and flows run
+one after another, so at most ~20 probes/s by default. `--flows` is capped at 16 and `--probes-per-hop` at 10
 unless you pass `--i-know-what-im-doing`. This is a diagnostic tool
 for paths you're authorized to probe (your own network, a lab, a
 service you operate or have permission to test) -- it is not built or
