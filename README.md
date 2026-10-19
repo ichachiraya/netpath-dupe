@@ -44,17 +44,19 @@ Requires Python >= 3.10.
 ## Usage
 
 ```sh
-sudo pathprobe <dst> [--port 443] [--flows 3] [--probes-per-hop 3]
-               [--max-ttl 30] [--timeout 1.0] [--delay 0.2]
-               [--sport-base N] [--json] [--i-know-what-im-doing]
+sudo .venv/bin/pathprobe <dst> [--port 443] [--flows 3] [--probes-per-hop 3]
+                         [--max-ttl 30] [--timeout 1.0] [--delay 0.2]
+                         [--sport-base N] [--json] [--i-know-what-im-doing]
 ```
 
 Examples:
 
 ```sh
-sudo pathprobe 1.1.1.1 --port 443
-sudo pathprobe example.com --port 80 --flows 4 --probes-per-hop 5 --json
+sudo .venv/bin/pathprobe 1.1.1.1 --port 443
+sudo .venv/bin/pathprobe example.com --port 80 --flows 4 --probes-per-hop 5 --json
 ```
+
+sudo does not see the activated venv, so use the full `.venv/bin/` path.
 
 Or without installing the entry point: `sudo .venv/bin/python -m probe <dst> ...`
 
@@ -126,10 +128,11 @@ RST** for that same connection, because as far as it's concerned an
 unsolicited SYN-ACK arrived. This happens independently of the RST
 pathprobe sends itself once it classifies the reply. Both racing to
 send a RST to the same peer is harmless and expected -- it's simply
-why you may see two RSTs on the wire if you tcpdump this. On Linux you
-can suppress the kernel's copy with an `iptables -A OUTPUT -p tcp
---tcp-flags RST RST -j DROP` rule scoped to your probe's source port,
-but it isn't necessary for pathprobe to work correctly.
+why you may see two RSTs on the wire if you tcpdump this.
+
+You do not need to suppress the kernel's RST; pathprobe works correctly
+with it. Avoid blanket iptables rules that drop outgoing RSTs: they break
+normal TCP on the machine and also drop pathprobe's own RST.
 
 ## Lab
 
@@ -137,3 +140,17 @@ but it isn't necessary for pathprobe to work correctly.
 (`linux-probe -> R1 -> {R2, R3} -> R4 -> linux-server`, OSPF ECMP) to
 exercise multipath probing and the rate-limit heuristic end to end.
 See `lab/README.md`.
+Not yet run end to end.
+
+## Known limitations
+
+- Each TTL waits the full `--timeout` for replies, even after every
+  probe at that TTL has been answered.
+- Ctrl+C may not stop a run immediately.
+- VMware NAT networking breaks traceroute, so run from a bridged
+  interface or a real host instead.
+- Some NATs rewrite or zero the IPv4 ID. Hops behind them can't be
+  matched and show up as timeouts.
+- No IPv6 support: the probe ID lives in the IPv4 ID field.
+- The CLI checks `os.geteuid()` for root. Running as a non-root service
+  with `CAP_NET_RAW` will need that check changed.
