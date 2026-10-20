@@ -111,6 +111,10 @@ class TraceResult:
     port: int
     flows: List[FlowResult]
     graph: PathGraph
+    # Run parameters, recorded so stored runs can be compared. None for
+    # results built without them (e.g. in tests).
+    probes_per_hop: Optional[int] = None
+    max_ttl: Optional[int] = None
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

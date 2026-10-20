@@ -21,6 +21,7 @@ from probe import tracer
 from probe.models import TraceResult
 from probe.multipath import run_multipath
 from probe.packets import MAX_PROBE_IDX
+from probe.storage import StorageError, open_store
 
 # Rate-safety caps (see README "safety" section). --i-know-what-im-doing
 # bypasses them for people who understand the blast radius of a wider scan.
@@ -41,6 +42,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=1.0, help="Seconds to wait for replies per hop (default: 1.0)")
     p.add_argument("--delay", type=float, default=0.05, help="Minimum seconds between probe sends, across TTLs too (default: 0.05)")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary")
+    p.add_argument(
+        "--db",
+        metavar="URL",
+        default=None,
+        help="Also save the result to this database, e.g. sqlite:///data/pathprobe.db (default: don't store)",
+    )
     p.add_argument(
         "--sport-base",
         type=int,
@@ -125,6 +132,16 @@ def main(argv=None) -> None:
     _apply_safety_caps(args)
     _require_root()
 
+    # Open (and migrate) the store before probing, so a bad --db URL
+    # fails fast instead of after a full trace.
+    store = None
+    if args.db:
+        try:
+            store = open_store(args.db)
+        except StorageError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
     try:
         dst_ip = socket.gethostbyname(args.dst)
     except socket.gaierror as exc:
@@ -158,12 +175,24 @@ def main(argv=None) -> None:
         port=args.port,
         flows=flows,
         graph=graph,
+        probes_per_hop=args.probes_per_hop,
+        max_ttl=args.max_ttl,
     )
 
     if args.json:
         print(result.to_json())
     else:
         _print_text(result)
+
+    if store is not None:
+        try:
+            run_id = store.save_result(result)
+        except StorageError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            store.close()
+        print(f"saved as run {run_id}", file=sys.stderr)
 
 
 if __name__ == "__main__":

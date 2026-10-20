@@ -31,8 +31,24 @@ Notes for working on pathprobe. See README.md for usage.
   arrived.
 - Each run picks fresh random source ports (unless `--sport-base` is
   given), so firewall state left over from earlier runs can't collide.
-- Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`
-  and `multipath.build_graph()` are pure and tested without root.
+- **Design rule: storage only via `ResultStore`.** Code outside
+  `probe/storage/` uses `probe.storage.open_store(url)` and the
+  `ResultStore` Protocol (`probe/storage/base.py`) and never imports
+  `sqlite3`, `sqlalchemy` or `alembic`.
+  - Why: storage will move to PostgreSQL on a central server, and the
+    probe may upload over HTTPS instead of writing a DB. Backends must
+    be swappable without touching probe code.
+  - `SQLStore` (`sql.py`) uses SQLAlchemy Core, not the ORM, and only
+    portable types / SQL (no SQLite-only SQL). Tables live in
+    `schema.py`; any change there needs a new Alembic revision in
+    `probe/storage/alembic/versions/` (a test checks they match).
+    Migrations live inside the package so they ship with it and
+    `open_store` can run `upgrade head` itself.
+  - One transaction per `save_result`. Store tests are written against
+    the interface and also run on PostgreSQL if `PATHPROBE_TEST_PG_URL`
+    is set.
+- Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
+  `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.
 
 ## Known limitations

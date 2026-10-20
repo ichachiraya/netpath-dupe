@@ -8,7 +8,7 @@ one flow's serial hop list. Also flags hops whose loss pattern looks
 like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
 
 Phase 1 (this repo, right now): the `probe` CLI itself. Everything
-else in the tree (`server/`, `probe/scheduler.py`, `probe/storage.py`,
+else in the tree (`server/`, `probe/scheduler.py`,
 `probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
 docstring/comments in each for what's planned.
 
@@ -35,7 +35,7 @@ Phase 1 has been run against real networks:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-dev.txt   # scapy + pytest
+pip install -r requirements-dev.txt   # scapy, sqlalchemy, alembic + pytest
 pip install -e .
 ```
 
@@ -46,7 +46,8 @@ Requires Python >= 3.10.
 ```sh
 sudo .venv/bin/pathprobe <dst> [--port 443] [--flows 3] [--probes-per-hop 3]
                          [--max-ttl 30] [--timeout 1.0] [--delay 0.05]
-                         [--sport-base N] [--json] [--i-know-what-im-doing]
+                         [--sport-base N] [--json] [--db URL]
+                         [--i-know-what-im-doing]
 ```
 
 Examples:
@@ -59,6 +60,32 @@ sudo .venv/bin/pathprobe example.com --port 80 --flows 4 --probes-per-hop 5 --js
 sudo does not see the activated venv, so use the full `.venv/bin/` path.
 
 Or without installing the entry point: `sudo .venv/bin/python -m probe <dst> ...`
+
+## Saving results
+
+By default nothing is stored. `--db URL` also saves each run:
+
+```sh
+sudo .venv/bin/pathprobe 1.1.1.1 --db sqlite:///data/pathprobe.db
+```
+
+- Supported URLs: `sqlite:///relative/path.db`, `sqlite:////absolute/path.db`,
+  `postgresql://user:pw@host/dbname` (needs a driver, e.g.
+  `pip install psycopg2-binary`). Anything else is rejected.
+- The schema is created/upgraded automatically (Alembic `upgrade head`)
+  when the store is opened. To migrate by hand:
+  `PATHPROBE_DB_URL=<url> .venv/bin/alembic upgrade head`.
+- Tables: `runs` (one row per run: time in UTC, dst, port, src, flow
+  count, probes per hop, max TTL, whether the destination was reached,
+  and the full result as JSON in `raw_json`) and `hops` (one row per
+  flow per TTL: responder, RTT min/avg/max, loss, rate-limit flag).
+- Under sudo the SQLite file (and `data/`) will be owned by root.
+- `data/` and `*.db` are gitignored.
+
+Code uses storage only through `probe.storage.open_store(url)` and the
+`ResultStore` interface (`save_result`, `list_runs`, `get_run`, `close`),
+so the backend can change (PostgreSQL on a central server, HTTPS
+upload) without touching probe code.
 
 ## Why sudo
 
@@ -73,7 +100,10 @@ Everything *except* `probe/tracer.py`, `probe/multipath.py`'s network
 call, and `probe/__main__.py` is pure Python with no I/O, and the test
 suite (`pytest`, no sudo) covers exactly that pure part: packet
 encoding/classification, stats aggregation, and multi-flow graph
-merging.
+merging, plus the result store against a temp SQLite file. Set
+`PATHPROBE_TEST_PG_URL=postgresql://...` to run the store tests
+against PostgreSQL too (use a throwaway database: tests drop the
+tables after each run).
 
 ## Safety
 

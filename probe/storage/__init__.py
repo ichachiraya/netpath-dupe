@@ -1,0 +1,59 @@
+"""Result persistence. Everything outside this package uses only
+open_store() and the ResultStore interface -- never a database library.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from probe.storage.base import ResultStore, StorageError
+
+__all__ = ["ResultStore", "StorageError", "open_store"]
+
+# URL scheme (before any "+driver") -> backend.
+_SQL_SCHEMES = {"sqlite", "postgresql"}
+
+
+def open_store(url: str, migrate: bool = True) -> ResultStore:
+    """Open a ResultStore for a database URL, e.g.
+    sqlite:///data/pathprobe.db or postgresql://user:pw@host/pathprobe.
+
+    With migrate=True (default) the schema is brought to the latest
+    Alembic revision first.
+    """
+    scheme = url.split(":", 1)[0].split("+", 1)[0].lower() if ":" in url else ""
+    if scheme not in _SQL_SCHEMES:
+        raise StorageError(
+            # Only echo the scheme: the rest of the URL may hold a password.
+            f"unsupported storage URL scheme {scheme!r}: expected sqlite:///path/to/file.db "
+            "or postgresql://user:password@host/dbname"
+        )
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from probe.storage import migrations
+    from probe.storage.sql import SQLStore
+
+    try:
+        if scheme == "sqlite":
+            _ensure_sqlite_dir(url)
+        store = SQLStore(url)
+    except (ImportError, SQLAlchemyError, OSError) as exc:
+        # ImportError: e.g. postgresql:// without a driver installed.
+        raise StorageError(f"cannot open storage: {exc}") from exc
+    if migrate:
+        try:
+            migrations.upgrade(store.engine)
+        except SQLAlchemyError as exc:
+            store.close()
+            raise StorageError(f"cannot open storage: {exc}") from exc
+    return store
+
+
+def _ensure_sqlite_dir(url: str) -> None:
+    # SQLite creates the file but not its directory (e.g. data/).
+    from sqlalchemy.engine import make_url
+
+    db = make_url(url).database
+    if db and db != ":memory:":
+        Path(db).parent.mkdir(parents=True, exist_ok=True)

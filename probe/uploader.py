@@ -1,6 +1,6 @@
 """STUB -- Phase 4.
 
-Planned scope: ship stored TraceResults (from storage.py) to the
+Planned scope: ship stored TraceResults (from probe.storage) to the
 server (see server/README.md) over HTTPS, likely batched and retried
 on failure.
 
