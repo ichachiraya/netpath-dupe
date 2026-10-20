@@ -1,32 +1,30 @@
 """pathprobe CLI.
 
 Sends real packets, so this needs raw-socket privileges: run it with
-sudo (see README.md). Only this module and tracer.py/multipath.py
-(the network-touching path) require that -- everything else can be
+sudo (see README.md). Only this module, runner.py and
+tracer.py/multipath.py (the network-touching path) require that -- everything else can be
 imported and unit tested unprivileged.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime
-import json
-import os
-import random
 import signal
-import socket
 import sys
 
 from probe import tracer
 from probe.models import TraceResult
-from probe.multipath import run_multipath
-from probe.packets import MAX_PROBE_IDX
+from probe.runner import (
+    MAX_SAFE_FLOWS,
+    MAX_SAFE_PROBES_PER_HOP,
+    ProbeError,
+    ProbeOptions,
+    add_probe_options,
+    apply_safety_caps,
+    require_root,
+    run_once,
+)
 from probe.storage import StorageError, open_store
-
-# Rate-safety caps (see README "safety" section). --i-know-what-im-doing
-# bypasses them for people who understand the blast radius of a wider scan.
-MAX_SAFE_FLOWS = 16
-MAX_SAFE_PROBES_PER_HOP = 10
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -36,11 +34,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     p.add_argument("dst", help="Destination hostname or IP")
     p.add_argument("--port", type=int, default=443, help="Destination TCP port (default: 443)")
-    p.add_argument("--flows", type=int, default=3, help="Number of parallel flows / sports to probe (default: 3)")
-    p.add_argument("--probes-per-hop", type=int, default=3, help="Probes sent per TTL per flow (default: 3)")
-    p.add_argument("--max-ttl", type=int, default=30, help="Maximum TTL to probe (default: 30)")
-    p.add_argument("--timeout", type=float, default=1.0, help="Seconds to wait for replies per hop (default: 1.0)")
-    p.add_argument("--delay", type=float, default=0.05, help="Minimum seconds between probe sends, across TTLs too (default: 0.05)")
+    add_probe_options(p)
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary")
     p.add_argument(
         "--db",
@@ -60,51 +54,6 @@ def parse_args(argv=None) -> argparse.Namespace:
         help=f"Allow --flows above {MAX_SAFE_FLOWS} or --probes-per-hop above {MAX_SAFE_PROBES_PER_HOP}",
     )
     return p.parse_args(argv)
-
-
-def _apply_safety_caps(args: argparse.Namespace) -> None:
-    # Hard limit, not a safety cap: the probe index is packed into 4 bits
-    # of the IP ID (see packets.encode_ip_id), so no override can lift it.
-    if args.probes_per_hop > MAX_PROBE_IDX + 1:
-        print(f"error: --probes-per-hop cannot exceed {MAX_PROBE_IDX + 1}", file=sys.stderr)
-        sys.exit(1)
-    if args.i_know_what_im_doing:
-        return
-    if args.flows > MAX_SAFE_FLOWS:
-        print(
-            f"warning: --flows {args.flows} capped to {MAX_SAFE_FLOWS} (use --i-know-what-im-doing to override)",
-            file=sys.stderr,
-        )
-        args.flows = MAX_SAFE_FLOWS
-    if args.probes_per_hop > MAX_SAFE_PROBES_PER_HOP:
-        print(
-            f"warning: --probes-per-hop {args.probes_per_hop} capped to {MAX_SAFE_PROBES_PER_HOP} "
-            "(use --i-know-what-im-doing to override)",
-            file=sys.stderr,
-        )
-        args.probes_per_hop = MAX_SAFE_PROBES_PER_HOP
-
-
-def _local_src_ip(dst_ip: str, dport: int) -> str:
-    """Figure out which local IP the OS would use to reach dst_ip, without
-    actually sending anything (UDP connect() just does route lookup)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect((dst_ip, dport))
-        return s.getsockname()[0]
-    finally:
-        s.close()
-
-
-def _require_root() -> None:
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        print(
-            "pathprobe needs raw-socket privileges to craft and sniff packets.\n"
-            "Re-run with sudo, e.g.:\n"
-            f"  sudo pathprobe {' '.join(sys.argv[1:])}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
 
 
 def _on_sigint(signum, frame) -> None:
@@ -129,8 +78,8 @@ def _print_text(result: TraceResult) -> None:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    _apply_safety_caps(args)
-    _require_root()
+    apply_safety_caps(args)
+    require_root()
 
     # Open (and migrate) the store before probing, so a bad --db URL
     # fails fast instead of after a full trace.
@@ -142,42 +91,15 @@ def main(argv=None) -> None:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
 
-    try:
-        dst_ip = socket.gethostbyname(args.dst)
-    except socket.gaierror as exc:
-        print(f"error: could not resolve {args.dst!r}: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    src_ip = _local_src_ip(dst_ip, args.port)
-    sport_base = args.sport_base if args.sport_base is not None else random.randint(20000, 60000)
-
     signal.signal(signal.SIGINT, _on_sigint)
     try:
-        flows, graph = run_multipath(
-            dst_ip=dst_ip,
-            dport=args.port,
-            flows=args.flows,
-            probes_per_hop=args.probes_per_hop,
-            max_ttl=args.max_ttl,
-            timeout=args.timeout,
-            delay=args.delay,
-            sport_base=sport_base,
-        )
+        result = run_once(args.dst, args.port, ProbeOptions.from_args(args), sport_base=args.sport_base)
+    except ProbeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         sys.exit(130)
-
-    result = TraceResult(
-        timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        src=src_ip,
-        dst=dst_ip,
-        dst_input=args.dst,
-        port=args.port,
-        flows=flows,
-        graph=graph,
-        probes_per_hop=args.probes_per_hop,
-        max_ttl=args.max_ttl,
-    )
 
     if args.json:
         print(result.to_json())

@@ -179,3 +179,11 @@ def test_migrations_match_schema(db_url):
 
     open_store(db_url).close()
     assert migrations.schema_diff(db_url) == []
+
+
+def test_redact_removes_url_and_password():
+    from probe.storage import _redact
+
+    url = "postgresql://user:s3cret@db.example/pathprobe"
+    msg = _redact(f"could not parse {url!r}; auth failed for password s3cret", url)
+    assert "s3cret" not in msg and "<database url>" in msg

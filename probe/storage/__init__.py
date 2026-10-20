@@ -40,14 +40,29 @@ def open_store(url: str, migrate: bool = True) -> ResultStore:
         store = SQLStore(url)
     except (ImportError, SQLAlchemyError, OSError) as exc:
         # ImportError: e.g. postgresql:// without a driver installed.
-        raise StorageError(f"cannot open storage: {exc}") from exc
+        raise StorageError(f"cannot open storage: {_redact(str(exc), url)}") from exc
     if migrate:
         try:
             migrations.upgrade(store.engine)
         except SQLAlchemyError as exc:
             store.close()
-            raise StorageError(f"cannot open storage: {exc}") from exc
+            raise StorageError(f"cannot open storage: {_redact(str(exc), url)}") from exc
     return store
+
+
+def _redact(message: str, url: str) -> str:
+    """Strip the URL and its password from an error message, so a
+    StorageError is always safe to print or log."""
+    message = message.replace(url, "<database url>")
+    try:
+        from sqlalchemy.engine import make_url
+
+        password = make_url(url).password
+    except Exception:
+        password = None
+    if password:
+        message = message.replace(str(password), "***")
+    return message
 
 
 def _ensure_sqlite_dir(url: str) -> None:

@@ -69,7 +69,9 @@ class SQLStore:
         try:
             return self._insert(run_row, flows)
         except SQLAlchemyError as exc:
-            raise StorageError(f"failed to save result: {exc}") from exc
+            # Prefer the driver's message: str(exc) also embeds the SQL
+            # and every bound parameter, including the whole raw_json.
+            raise StorageError(f"failed to save result: {getattr(exc, 'orig', None) or exc}") from exc
 
     def _insert(self, run_row: Dict[str, Any], flows: List[Dict[str, Any]]) -> int:
         # engine.begin(): one transaction, committed on success, rolled

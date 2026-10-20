@@ -7,9 +7,9 @@ branches (different flows taking different routers) instead of just
 one flow's serial hop list. Also flags hops whose loss pattern looks
 like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
 
-Phase 1 (this repo, right now): the `probe` CLI itself. Everything
-else in the tree (`server/`, `probe/scheduler.py`,
-`probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
+Phase 1: the `pathprobe` CLI. Phase 2 (in progress): result storage
+(`--db`) and `pathprobe-scheduler`. Everything else in the tree
+(`server/`, `probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
 docstring/comments in each for what's planned.
 
 ## Status
@@ -29,6 +29,14 @@ Phase 1 has been run against real networks:
   a few flows, and *which* flows time out changes between runs, so it
   looks like ICMP rate limiting, not a fixed hole. No run got past
   TTL 8 to the destination, so the SYN-ACK/RST path is untested on Linux.
+
+Phase 2:
+
+- **Storage** (`--db`, SQLite/PostgreSQL via `probe/storage/`): done,
+  unit tested on SQLite only; not yet tested against a real PostgreSQL.
+- **Scheduler** (`pathprobe-scheduler`): done and unit tested with a
+  fake runner/clock; not yet run against a real network. No systemd
+  unit yet (`deploy/` is still a stub).
 
 ## Install
 
@@ -60,6 +68,39 @@ sudo .venv/bin/pathprobe example.com --port 80 --flows 4 --probes-per-hop 5 --js
 sudo does not see the activated venv, so use the full `.venv/bin/` path.
 
 Or without installing the entry point: `sudo .venv/bin/python -m probe <dst> ...`
+
+### Scheduler
+
+Probe one or more targets on a fixed interval and store every result:
+
+```sh
+sudo PATHPROBE_DB_URL=sqlite:///data/pathprobe.db \
+    .venv/bin/pathprobe-scheduler --target 1.1.1.1:443 --target example.com:80
+```
+
+```
+pathprobe-scheduler --target HOST:PORT [--target HOST:PORT ...]
+                    [--interval 300] [--db URL] [--once]
+                    [--flows 3] [--probes-per-hop 3] [--max-ttl 30]
+                    [--timeout 1.0] [--delay 0.05] [--i-know-what-im-doing]
+```
+
+- The DB URL comes from `--db` or, if that's missing, `PATHPROBE_DB_URL`
+  (keeps passwords off the command line and out of `ps`). One of the two
+  is required. URLs and passwords are never logged.
+- Targets are probed one after another, never in parallel. `--interval`
+  is measured start-to-start with +-10% random jitter; minimum 60 s
+  unless `--i-know-what-im-doing`. If a cycle takes longer than the
+  interval, a warning is logged and the next cycle starts at once.
+- Every run gets fresh random source ports that don't overlap recent
+  runs, so stale firewall state can't interfere.
+- A failing target (probe or storage error) is logged and skipped; the
+  loop keeps going.
+- Logs go to stdout, one line per run:
+  `target=1.1.1.1:443 run_id=12 reached=yes hops=7 duration=9.3s`.
+- SIGINT/SIGTERM stop the current run quickly, close the store, exit 0.
+- `--once` runs a single cycle and exits. Same probe defaults, safety
+  caps and root requirement as `pathprobe`. Also `python -m probe.scheduler`.
 
 ## Saving results
 

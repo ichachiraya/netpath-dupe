@@ -47,6 +47,17 @@ Notes for working on pathprobe. See README.md for usage.
   - One transaction per `save_result`. Store tests are written against
     the interface and also run on PostgreSQL if `PATHPROBE_TEST_PG_URL`
     is set.
+- **One probe path:** `probe/runner.py:run_once()` is the only code that
+  turns (target, options) into a TraceResult. Both `pathprobe`
+  (`__main__.py`) and `pathprobe-scheduler` (`scheduler.py`) call it, and
+  share `add_probe_options` / `apply_safety_caps` / `require_root`.
+  Don't duplicate probing logic in a new entry point.
+- **Scheduler:** targets run sequentially; every run gets a fresh sport
+  range that doesn't overlap recent runs (`SportPicker`); one failing
+  target never stops the loop; DB URLs/passwords never go in logs
+  (`StorageError` messages are redacted for that). `Scheduler` takes the
+  runner, clock and wait as arguments so the loop is tested without
+  network or real time.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.
