@@ -12,6 +12,16 @@ import json
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+# TraceResult.probe_status / FlowResult.status values.
+STATUS_OK = "ok"
+# The probe's own network was unusable (no route to the target, or the
+# next hop's MAC didn't resolve), so nothing was sent: "probe offline",
+# not a path outage.
+STATUS_LOCAL_NETWORK_DOWN = "local_network_down"
+# TTL 1 and TTL 2 both got no reply at all, so the flow was stopped
+# early. On a run: every flow ended this way.
+STATUS_NO_REPLY_FROM_FIRST_HOPS = "no_reply_from_first_hops"
+
 
 @dataclass
 class ProbeReply:
@@ -69,6 +79,8 @@ class FlowResult:
     reached_destination: bool = False
     # "dest_synack" (open port) or "dest_rst" (closed port), else None.
     dest_reply_type: Optional[str] = None
+    # STATUS_OK, or STATUS_NO_REPLY_FROM_FIRST_HOPS if stopped early.
+    status: str = STATUS_OK
 
 
 @dataclass
@@ -115,6 +127,10 @@ class TraceResult:
     # results built without them (e.g. in tests).
     probes_per_hop: Optional[int] = None
     max_ttl: Optional[int] = None
+    # One of the STATUS_* values above; probe_status_reason says why
+    # when it isn't STATUS_OK.
+    probe_status: str = STATUS_OK
+    probe_status_reason: Optional[str] = None
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

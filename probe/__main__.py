@@ -13,7 +13,7 @@ import signal
 import sys
 
 from probe import tracer
-from probe.models import TraceResult
+from probe.models import STATUS_LOCAL_NETWORK_DOWN, STATUS_OK, TraceResult
 from probe.runner import (
     MAX_SAFE_FLOWS,
     MAX_SAFE_PROBES_PER_HOP,
@@ -65,8 +65,12 @@ def _on_sigint(signum, frame) -> None:
 
 def _print_text(result: TraceResult) -> None:
     print(f"pathprobe -> {result.dst_input} ({result.dst}) port {result.port}  [{len(result.flows)} flow(s)]")
+    if result.probe_status != STATUS_OK:
+        print(f"probe status: {result.probe_status} ({result.probe_status_reason})")
     for flow in result.flows:
         status = f"reached ({flow.dest_reply_type})" if flow.reached_destination else "did not reach destination"
+        if flow.status != STATUS_OK:
+            status += f", stopped early: {flow.status}"
         print(f"\nflow sport={flow.sport} dport={flow.dport}  {status}")
         for hop in flow.hops:
             ip = hop.responder_ip or "*"
@@ -100,6 +104,8 @@ def main(argv=None) -> None:
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         sys.exit(130)
+    if result.probe_status == STATUS_LOCAL_NETWORK_DOWN:
+        print(f"local network down: {result.probe_status_reason}, skipping {args.dst}", file=sys.stderr)
 
     if args.json:
         print(result.to_json())

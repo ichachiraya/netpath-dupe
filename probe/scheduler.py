@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Callable, Deque, List, Mapping, Optional
 
 from probe import tracer
-from probe.models import TraceResult
+from probe.models import STATUS_LOCAL_NETWORK_DOWN, STATUS_OK, TraceResult
 from probe.runner import (
     MAX_SAFE_FLOWS,
     MAX_SAFE_PROBES_PER_HOP,
@@ -152,6 +152,9 @@ class Scheduler:
         start = self.clock()
         try:
             result = self.runner(target, self.sports.next(self.flows))
+            if result.probe_status == STATUS_LOCAL_NETWORK_DOWN:
+                # Saved anyway, so the gap shows up as "probe offline".
+                log.warning("local network down: %s, skipping %s", result.probe_status_reason, target)
             run_id = self.store.save_result(result)
         except KeyboardInterrupt:
             # tracer raises this once tracer.STOP is set (by our signal
@@ -166,15 +169,18 @@ class Scheduler:
         except Exception as exc:
             log.error("target=%s run failed: %s: %s", target, type(exc).__name__, exc)
             return
+        if result.probe_status == STATUS_LOCAL_NETWORK_DOWN:
+            return
         hops = max((len(f.hops) for f in result.flows), default=0)
         reached = any(f.reached_destination for f in result.flows)
         log.info(
-            "target=%s run_id=%s reached=%s hops=%d duration=%.1fs",
+            "target=%s run_id=%s reached=%s hops=%d duration=%.1fs%s",
             target,
             run_id,
             "yes" if reached else "no",
             hops,
             self.clock() - start,
+            "" if result.probe_status == STATUS_OK else f" status={result.probe_status}",
         )
 
 

@@ -1,6 +1,8 @@
-"""Tests for the raw-socket capability check in probe/runner.py.
+"""Tests for probe/runner.py: the raw-socket capability check and
+run_once()'s local-network handling.
 
-socket.socket is mocked, so no real raw socket is ever opened.
+socket.socket, DNS, routes and probing are mocked, so no real raw
+socket is ever opened and nothing is sent.
 """
 
 import errno
@@ -9,6 +11,13 @@ import socket
 import pytest
 
 from probe import runner
+from probe.models import (
+    STATUS_LOCAL_NETWORK_DOWN,
+    STATUS_NO_REPLY_FROM_FIRST_HOPS,
+    STATUS_OK,
+    FlowResult,
+    PathGraph,
+)
 
 
 class FakeSocket:
@@ -98,3 +107,86 @@ def test_unprivileged_user_is_refused_for_real():
         assert runner.raw_socket_error() is not None
     else:
         pytest.skip("this process has CAP_NET_RAW")
+
+
+# --- run_once: local network check (DNS, routes, probing all faked) ---------
+
+def _fake_network(monkeypatch, down_reason=None, flow_statuses=(STATUS_OK,), src_error=None):
+    """Fake everything run_once touches; returns a log of what ran."""
+    calls = []
+    monkeypatch.setattr(runner.socket, "gethostbyname", lambda host: "192.0.2.10")
+    monkeypatch.setattr(runner.tracer, "refresh_routes", lambda: calls.append("resync"))
+
+    def check(dst_ip):
+        calls.append(("check", dst_ip))
+        return down_reason
+
+    def src_ip(dst_ip, port):
+        if src_error:
+            raise OSError(src_error)
+        return "192.0.2.1"
+
+    def multipath(**kwargs):
+        calls.append("probe")
+        flows = [FlowResult(sport=kwargs["sport_base"] + i, dport=443, dst_ip="192.0.2.10", isn=1, base_ip_id=0,
+                            status=st) for i, st in enumerate(flow_statuses)]
+        return flows, PathGraph()
+
+    monkeypatch.setattr(runner.tracer, "local_network_error", check)
+    monkeypatch.setattr(runner, "_local_src_ip", src_ip)
+    monkeypatch.setattr(runner, "run_multipath", multipath)
+    return calls
+
+
+def test_run_once_refreshes_routes_then_checks_then_probes(monkeypatch):
+    calls = _fake_network(monkeypatch)
+    result = runner.run_once("example.test", 443, runner.ProbeOptions(), sport_base=40000)
+    assert calls == ["resync", ("check", "192.0.2.10"), "probe"]
+    assert result.probe_status == STATUS_OK and result.probe_status_reason is None
+    assert len(result.flows) == 1
+
+
+def test_run_once_local_network_down_does_not_probe(monkeypatch):
+    calls = _fake_network(monkeypatch, down_reason="no route to 192.0.2.10", src_error="Network is unreachable")
+    result = runner.run_once("example.test", 443, runner.ProbeOptions(), sport_base=40000)
+    assert "probe" not in calls
+    assert result.probe_status == STATUS_LOCAL_NETWORK_DOWN
+    assert result.probe_status_reason == "no route to 192.0.2.10"
+    assert result.flows == [] and result.graph.nodes == []
+    assert result.src == "0.0.0.0"  # no route, so no source address either
+    assert (result.dst, result.dst_input, result.port) == ("192.0.2.10", "example.test", 443)
+
+
+def test_run_once_local_network_down_keeps_src_when_route_exists(monkeypatch):
+    _fake_network(monkeypatch, down_reason="no ARP reply from next hop 192.168.1.1 on eth0")
+    assert runner.run_once("example.test", 443, runner.ProbeOptions()).src == "192.0.2.1"
+
+
+def test_run_once_every_flow_silent_at_first_hops_marks_run(monkeypatch):
+    _fake_network(monkeypatch, flow_statuses=[STATUS_NO_REPLY_FROM_FIRST_HOPS] * 3)
+    result = runner.run_once("example.test", 443, runner.ProbeOptions(), sport_base=40000)
+    assert result.probe_status == STATUS_NO_REPLY_FROM_FIRST_HOPS
+
+
+def test_run_once_one_flow_through_is_still_ok(monkeypatch):
+    _fake_network(monkeypatch, flow_statuses=[STATUS_NO_REPLY_FROM_FIRST_HOPS, STATUS_OK])
+    assert runner.run_once("example.test", 443, runner.ProbeOptions(), sport_base=40000).probe_status == STATUS_OK
+
+
+def test_cli_prints_local_network_down_line_and_still_saves(monkeypatch, tmp_path, capsys):
+    from probe import __main__ as cli
+    from probe.storage import open_store
+
+    _fake_network(monkeypatch, down_reason="no route to 192.0.2.10")
+    monkeypatch.setattr(cli, "require_raw_sockets", lambda: None)
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    cli.main(["example.test", "--db", url])
+    out = capsys.readouterr()
+    assert "local network down: no route to 192.0.2.10, skipping example.test" in out.err
+    assert "probe status: local_network_down" in out.out
+    store = open_store(url)
+    try:
+        assert [r["probe_status"] for r in store.list_runs()] == [STATUS_LOCAL_NETWORK_DOWN]
+    finally:
+        store.close()

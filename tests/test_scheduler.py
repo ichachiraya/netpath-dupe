@@ -11,7 +11,14 @@ import random
 import pytest
 
 from probe import scheduler as sched
-from probe.models import FlowResult, HopStats, PathGraph, TraceResult
+from probe.models import (
+    STATUS_LOCAL_NETWORK_DOWN,
+    STATUS_NO_REPLY_FROM_FIRST_HOPS,
+    FlowResult,
+    HopStats,
+    PathGraph,
+    TraceResult,
+)
 from probe.scheduler import JITTER, Scheduler, SportPicker, Target, parse_args, parse_target, resolve_db_url
 from probe.storage import StorageError, open_store
 
@@ -153,6 +160,38 @@ def test_summary_line(caplog):
     with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
         s.run(once=True)
     assert "target=192.0.2.1:443 run_id=1 reached=yes hops=3 duration=4.0s" in caplog.text
+
+
+def test_local_network_down_logs_one_line_and_saves_run(caplog):
+    store = FakeStore()
+
+    def runner(target, sport_base):
+        return TraceResult(timestamp="2026-10-20T10:00:00+00:00", src="0.0.0.0", dst=target.host,
+                           dst_input=target.host, port=target.port, flows=[], graph=PathGraph(),
+                           probe_status=STATUS_LOCAL_NETWORK_DOWN, probe_status_reason="no route to 192.0.2.1")
+
+    s = Scheduler([T1], runner, store, 300.0, flows=3, clock=FakeClock(), wait=lambda _: True, rng=random.Random(1))
+    with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
+        s.run(once=True)
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == ["local network down: no route to 192.0.2.1, skipping 192.0.2.1:443"]
+    assert caplog.records[0].levelno == logging.WARNING
+    assert [r.probe_status for r in store.saved] == [STATUS_LOCAL_NETWORK_DOWN]
+
+
+def test_summary_line_shows_non_ok_status(caplog):
+    s, _, _, _ = make(targets=(T1,), run_seconds=4.0)
+    real_runner = s.runner
+
+    def runner(target, sport_base):
+        result = real_runner(target, sport_base)
+        result.probe_status = STATUS_NO_REPLY_FROM_FIRST_HOPS
+        return result
+
+    s.runner = runner
+    with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
+        s.run(once=True)
+    assert "duration=4.0s status=no_reply_from_first_hops" in caplog.text
 
 
 def test_stop_during_wait_ends_loop():

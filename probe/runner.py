@@ -16,7 +16,14 @@ import sys
 from dataclasses import dataclass
 from typing import Optional
 
-from probe.models import TraceResult
+from probe import tracer
+from probe.models import (
+    STATUS_LOCAL_NETWORK_DOWN,
+    STATUS_NO_REPLY_FROM_FIRST_HOPS,
+    STATUS_OK,
+    PathGraph,
+    TraceResult,
+)
 from probe.multipath import run_multipath
 from probe.packets import MAX_PROBE_IDX
 
@@ -147,13 +154,29 @@ def _local_src_ip(dst_ip: str, dport: int) -> str:
 def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[int] = None) -> TraceResult:
     """Resolve dst, trace it with options and return the TraceResult.
 
-    sport_base=None picks a fresh random one. Raises ProbeError if the
-    run can't start, KeyboardInterrupt if tracer.STOP is set mid-run.
+    Scapy's routing table is refreshed first, and if the local network
+    can't reach dst (no route, next-hop MAC unresolved) nothing is
+    probed: the result has probe_status STATUS_LOCAL_NETWORK_DOWN, the
+    reason in probe_status_reason, and no flows.
+
+    sport_base=None picks a fresh random one. Raises ProbeError if dst
+    doesn't resolve, KeyboardInterrupt if tracer.STOP is set mid-run.
     """
     try:
         dst_ip = socket.gethostbyname(dst)
     except socket.gaierror as exc:
         raise ProbeError(f"could not resolve {dst!r}: {exc}") from exc
+
+    tracer.refresh_routes()
+    down_reason = tracer.local_network_error(dst_ip)
+    if down_reason is not None:
+        try:
+            src_ip = _local_src_ip(dst_ip, port)
+        except OSError:
+            src_ip = "0.0.0.0"
+        return _result(dst, dst_ip, src_ip, port, options, [], PathGraph(),
+                       STATUS_LOCAL_NETWORK_DOWN, down_reason)
+
     try:
         src_ip = _local_src_ip(dst_ip, port)
     except OSError as exc:
@@ -171,6 +194,13 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
         delay=options.delay,
         sport_base=sport_base,
     )
+    status, reason = STATUS_OK, None
+    if flows and all(f.status == STATUS_NO_REPLY_FROM_FIRST_HOPS for f in flows):
+        status, reason = STATUS_NO_REPLY_FROM_FIRST_HOPS, "no reply at TTL 1 or 2 on any flow"
+    return _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason)
+
+
+def _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason) -> TraceResult:
     return TraceResult(
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         src=src_ip,
@@ -181,4 +211,6 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
         graph=graph,
         probes_per_hop=options.probes_per_hop,
         max_ttl=options.max_ttl,
+        probe_status=status,
+        probe_status_reason=reason,
     )

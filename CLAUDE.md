@@ -29,6 +29,19 @@ Notes for working on pathprobe. See README.md for usage.
   TTL currently being probed (probing is sequential, one TTL at a time),
   and given the idx of the earliest unanswered probe sent before the reply
   arrived.
+- **Local network check / probe status.** `run_once()` first calls
+  `tracer.refresh_routes()` (`conf.route.resync()`; Scapy otherwise
+  keeps the table it read at import) and `tracer.local_network_error()`
+  (route exists + next-hop MAC resolves via ARP). If that fails nothing
+  is probed and the TraceResult has `probe_status="local_network_down"`,
+  a `probe_status_reason` and no flows; it is still saved, and the
+  scheduler logs one line `local network down: <reason>, skipping
+  <target>`. `run_flow()` stops a flow after TTL 2 if TTL 1 and 2 got
+  zero replies (`FlowResult.status="no_reply_from_first_hops"`; the run
+  gets that status if every flow did). Status values are `STATUS_*` in
+  `probe/models.py`; `runs.probe_status` (migration 0002, default
+  "ok") exposes it in `list_runs`/`get_run`. tracer.py filters Scapy's
+  "MAC address to reach destination not found" warning.
 - Each run picks fresh random source ports (unless `--sport-base` is
   given), so firewall state left over from earlier runs can't collide.
 - **Design rule: storage only via `ResultStore`.** Code outside

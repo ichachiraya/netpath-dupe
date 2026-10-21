@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from probe.models import FlowResult, GraphEdge, GraphNode, HopStats, PathGraph, TraceResult
+from probe.models import STATUS_LOCAL_NETWORK_DOWN, STATUS_OK, FlowResult, GraphEdge, GraphNode, HopStats, PathGraph, TraceResult
 from probe.storage import ResultStore, StorageError, open_store
 
 PG_URL = os.environ.get("PATHPROBE_TEST_PG_URL")
@@ -172,6 +172,56 @@ def test_reopen_keeps_data(db_url):
         assert s.get_run(run_id)["flows"] == 2
     finally:
         s.close()
+
+
+def test_probe_status_defaults_to_ok(store):
+    run_id = store.save_result(_result())
+    assert store.get_run(run_id)["probe_status"] == STATUS_OK
+    d = _result().to_dict()
+    del d["probe_status"]  # e.g. a result from an older probe
+    assert store.get_run(store.save_result(d))["probe_status"] == STATUS_OK
+
+
+def test_probe_status_in_get_run_and_list_runs(store):
+    offline = TraceResult(timestamp="2026-10-20T11:00:00+00:00", src="0.0.0.0", dst="192.0.2.10",
+                          dst_input="example.test", port=443, flows=[], graph=PathGraph(),
+                          probes_per_hop=3, max_ttl=30, probe_status=STATUS_LOCAL_NETWORK_DOWN,
+                          probe_status_reason="no route to 192.0.2.10")
+    ok_id = store.save_result(_result())
+    off_id = store.save_result(offline)
+
+    run = store.get_run(off_id)
+    assert run["probe_status"] == STATUS_LOCAL_NETWORK_DOWN
+    assert run["hops"] == [] and run["flows"] == 0 and run["reached"] is False
+    assert run["result"]["probe_status_reason"] == "no route to 192.0.2.10"
+    assert [(r["id"], r["probe_status"]) for r in store.list_runs()] == [
+        (off_id, STATUS_LOCAL_NETWORK_DOWN),
+        (ok_id, STATUS_OK),
+    ]
+
+
+def test_migration_0002_marks_existing_runs_ok(db_url):
+    """A database at 0001 with a run in it gets probe_status "ok"."""
+    from sqlalchemy import insert
+
+    from probe.storage import migrations
+    from probe.storage.schema import runs
+
+    store = open_store(db_url, migrate=False)
+    try:
+        migrations.upgrade(store.engine, "0001")
+        with store.engine.begin() as conn:
+            # Only 0001's columns, as an old probe would have written.
+            conn.execute(insert(runs).values(
+                started_at=datetime.datetime(2026, 10, 20, tzinfo=datetime.timezone.utc), dst="192.0.2.10",
+                dst_input="x", port=443, src="192.0.2.1", flows=0, reached=False, raw_json="{}",
+            ))
+        migrations.upgrade(store.engine)
+        assert [r["probe_status"] for r in store.list_runs()] == [STATUS_OK]
+        migrations.downgrade(store.engine, "0001")
+        migrations.upgrade(store.engine)
+    finally:
+        store.close()
 
 
 def test_migrations_match_schema(db_url):

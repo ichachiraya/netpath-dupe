@@ -99,7 +99,11 @@ pathprobe-scheduler --target HOST:PORT [HOST:PORT ...] [--target ...]
 - A failing target (probe or storage error) is logged and skipped; the
   loop keeps going.
 - Logs go to stdout, one line per run:
-  `target=1.1.1.1:443 run_id=12 reached=yes hops=7 duration=9.3s`.
+  `target=1.1.1.1:443 run_id=12 reached=yes hops=7 duration=9.3s`
+  (plus ` status=...` when the probe status isn't `ok`). If the probe's
+  own network is down the line is instead
+  `local network down: no route to 1.1.1.1, skipping 1.1.1.1:443`
+  (see [Probe status](#probe-status)).
 - SIGINT/SIGTERM stop the current run quickly, close the store, exit 0.
 - `--once` runs a single cycle and exits. Same probe defaults, safety
   caps and raw-socket requirement as `pathprobe`. Also `python -m probe.scheduler`.
@@ -137,6 +141,10 @@ sudo .venv/bin/pathprobe 1.1.1.1 --db sqlite:///data/pathprobe.db
   count, probes per hop, max TTL, whether the destination was reached,
   and the full result as JSON in `raw_json`) and `hops` (one row per
   flow per TTL: responder, RTT min/avg/max, loss, rate-limit flag).
+  `runs.probe_status` is `ok`, `local_network_down` or
+  `no_reply_from_first_hops` (see [Probe status](#probe-status));
+  `list_runs()`/`get_run()` return it. Runs saved before it existed
+  read as `ok`.
 - Under sudo the SQLite file (and `data/`) will be owned by root.
 - `data/` and `*.db` are gitignored.
 
@@ -176,6 +184,30 @@ unless you pass `--i-know-what-im-doing`. This is a diagnostic tool
 for paths you're authorized to probe (your own network, a lab, a
 service you operate or have permission to test) -- it is not built or
 intended for scanning infrastructure you don't control.
+
+## Probe status
+
+Every run records a `probe_status`, so a dashboard can show "probe
+offline" separately from a real path outage:
+
+- `ok`: probed normally (the destination may or may not have been
+  reached).
+- `local_network_down`: before probing, Scapy's routing table is
+  re-read (so a cable unplugged/replugged, or a service started before
+  the network was up, is noticed) and the route to the target and the
+  next hop's MAC (ARP) are checked. If either fails nothing is sent:
+  the run is saved with no flows/hops and the reason in
+  `result.probe_status_reason` (e.g. `no route to 1.1.1.1`, `no ARP
+  reply from next hop 192.168.1.1 on eth0`). Scapy's repeated "MAC
+  address to reach destination not found" warnings are silenced.
+- `no_reply_from_first_hops`: within a flow, if TTL 1 and TTL 2 both
+  get no reply at all, that flow stops there (flow `status` is
+  `no_reply_from_first_hops`) instead of waiting out every TTL. The run
+  gets this status when every flow stopped that way. Note: a first-hop
+  router that never sends ICMP time-exceeded, and a second hop that
+  doesn't either, will trigger this even though the path works.
+
+A DNS failure is still an error (no run saved), as before.
 
 ## How probing works
 

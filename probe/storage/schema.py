@@ -37,6 +37,9 @@ runs = Table(
     # Run parameters; NULL for results that didn't record them.
     Column("probes_per_hop", Integer, nullable=True),
     Column("max_ttl", Integer, nullable=True),
+    # "ok", "local_network_down" or "no_reply_from_first_hops" (see
+    # probe/models.py STATUS_*). Rows from before 0002 default to "ok".
+    Column("probe_status", Text, nullable=False, server_default="ok"),
     # True if any flow got a SYN-ACK/RST from the destination.
     Column("reached", Boolean, nullable=False),
     # The full TraceResult as JSON text, so nothing is lost if the

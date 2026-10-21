@@ -12,14 +12,17 @@ Linux (root or CAP_NET_RAW).
 
 from __future__ import annotations
 
+import logging
 import random
 import threading
 import time
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
+from scapy.config import conf
+from scapy.layers.l2 import getmacbyip
 from scapy.sendrecv import AsyncSniffer, send
 
-from probe.models import FlowResult, HopStats, ProbeReply
+from probe.models import STATUS_NO_REPLY_FROM_FIRST_HOPS, STATUS_OK, FlowResult, HopStats, ProbeReply
 from probe.packets import build_probe, build_rst, classify_reply, new_base_ip_id, new_isn
 from probe.stats import build_hop_stats, flag_rate_limited_hops
 
@@ -33,6 +36,56 @@ POLL_INTERVAL = 0.015
 # KeyboardInterrupt, so a Ctrl+C that lands mid-send would be lost; we
 # re-check this flag after every send and while waiting for replies.
 STOP = threading.Event()
+
+
+class _DropNoMacWarning(logging.Filter):
+    """Drops Scapy's "MAC address to reach destination not found"
+    warning, which it repeats for every probe while the local network
+    is down. local_network_error() reports that case once instead."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not str(record.msg).startswith("MAC address to reach destination not found")
+
+
+logging.getLogger("scapy.runtime").addFilter(_DropNoMacWarning())
+
+
+def refresh_routes() -> None:
+    """Re-read the OS routing table into Scapy.
+
+    Scapy reads it once at import, so a long-running process (the
+    scheduler, or one started before the network was up) would
+    otherwise keep using a stale table after the link changes.
+    """
+    conf.route.resync()
+
+
+def local_network_error(
+    dst_ip: str,
+    route: Optional[Callable] = None,
+    resolve_mac: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[str]:
+    """Check the probe's own network can reach dst_ip's next hop.
+
+    Returns None if there is a route and the next hop's MAC resolves
+    (via ARP, which sends a packet if it isn't cached), else a short
+    reason. route/resolve_mac default to Scapy's and are injectable
+    for tests.
+    """
+    route = route or conf.route.route
+    resolve_mac = resolve_mac or getmacbyip
+    try:
+        iface, src, gw = route(dst_ip, verbose=0)
+    except OSError as exc:
+        return f"route lookup for {dst_ip} failed: {exc}"
+    # Scapy's "no route" answer is (loopback, "0.0.0.0", "0.0.0.0").
+    if src == "0.0.0.0":
+        return f"no route to {dst_ip}"
+    next_hop = dst_ip if gw == "0.0.0.0" else gw
+    # getmacbyip follows the route itself, so it ARPs for next_hop.
+    if resolve_mac(dst_ip) is None:
+        return f"no ARP reply from next hop {next_hop} on {iface}"
+    return None
 
 
 def _raise_if_stopped() -> None:
@@ -195,7 +248,10 @@ def run_flow(
 ) -> FlowResult:
     """Trace one flow: constant (sport, dport, dst_ip), TTL 1..max_ttl.
 
-    Stops as soon as the destination replies (SYN-ACK or RST). If a
+    Stops as soon as the destination replies (SYN-ACK or RST), or after
+    TTL 2 if neither TTL 1 nor TTL 2 got a single reply (status
+    STATUS_NO_REPLY_FROM_FIRST_HOPS): then the problem is right next to
+    us and waiting out every remaining TTL tells us nothing. If a
     SYN-ACK comes back we send a RST to close the half-open probe
     cleanly instead of leaving it for the kernel to clean up (see
     README for the kernel's own auto-RST behaviour).
@@ -210,6 +266,7 @@ def run_flow(
     hops: List[HopStats] = []
     reached = False
     dest_reply_type = None
+    status = STATUS_OK
 
     for ttl in range(1, max_ttl + 1):
         replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, pacer)
@@ -228,6 +285,9 @@ def run_flow(
                 send(rst, verbose=False)
                 _raise_if_stopped()
             break
+        if ttl == 2 and all(h.probes_received == 0 for h in hops):
+            status = STATUS_NO_REPLY_FROM_FIRST_HOPS
+            break
 
     flow = FlowResult(
         sport=sport,
@@ -238,6 +298,7 @@ def run_flow(
         hops=hops,
         reached_destination=reached,
         dest_reply_type=dest_reply_type,
+        status=status,
     )
     flag_rate_limited_hops(flow.hops, flow.reached_destination)
     return flow

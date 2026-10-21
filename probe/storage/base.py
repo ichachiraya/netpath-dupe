@@ -34,6 +34,10 @@ class ResultStore(Protocol):
     def list_runs(self, dst: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
         """Run summaries (no hops, no raw result), newest first.
 
+        Each summary includes "probe_status" ("ok",
+        "local_network_down" or "no_reply_from_first_hops"), so a
+        dashboard can tell "probe offline" from a real path outage.
+
         dst filters on the resolved destination IP.
         """
         ...

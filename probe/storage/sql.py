@@ -64,6 +64,7 @@ class SQLStore:
             "probes_per_hop": data.get("probes_per_hop"),
             "max_ttl": data.get("max_ttl"),
             "reached": any(f.get("reached_destination") for f in flows),
+            "probe_status": data.get("probe_status") or "ok",
             "raw_json": json.dumps(data),
         }
         try:
