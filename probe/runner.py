@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import os
 import random
 import socket
 import sys
@@ -87,15 +86,47 @@ def apply_safety_caps(args: argparse.Namespace) -> None:
         args.probes_per_hop = MAX_SAFE_PROBES_PER_HOP
 
 
-def require_root(prog: str = "pathprobe") -> None:
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        print(
-            "pathprobe needs raw-socket privileges to craft and sniff packets.\n"
-            "Re-run with sudo, e.g.:\n"
-            f"  sudo {prog} {' '.join(sys.argv[1:])}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+# Linux ETH_P_ALL: what Scapy's L2 sniffing socket binds to.
+_ETH_P_ALL = 0x0003
+
+
+def _open_close(*socket_args) -> None:
+    s = socket.socket(*socket_args)
+    s.close()
+
+
+def raw_socket_error() -> Optional[str]:
+    """Try to open the raw sockets Scapy needs and close them again.
+
+    Returns None if they open, else a description of the first one that
+    failed. Checking the capability itself (not the uid) lets a non-root
+    process with CAP_NET_RAW (e.g. the systemd service) through, while
+    root still passes. AF_PACKET is Linux-only; elsewhere (macOS, BPF)
+    only the AF_INET raw socket is checked.
+    """
+    checks = [("AF_INET/SOCK_RAW", (socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP))]
+    if hasattr(socket, "AF_PACKET"):
+        checks.append(("AF_PACKET/SOCK_RAW", (socket.AF_PACKET, socket.SOCK_RAW, socket.htons(_ETH_P_ALL))))
+    for name, socket_args in checks:
+        try:
+            _open_close(*socket_args)
+        except OSError as exc:
+            return f"cannot open an {name} socket: {exc.strerror or exc}"
+    return None
+
+
+def require_raw_sockets(prog: str = "pathprobe") -> None:
+    error = raw_socket_error()
+    if error is None:
+        return
+    print(
+        f"{prog} needs raw-socket privileges to craft and sniff packets ({error}).\n"
+        "Re-run with sudo, e.g.:\n"
+        f"  sudo {prog} {' '.join(sys.argv[1:])}\n"
+        "or grant CAP_NET_RAW (the pathprobe-scheduler systemd unit does this).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def random_sport_base(rng: Optional[random.Random] = None) -> int:

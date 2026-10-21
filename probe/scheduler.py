@@ -9,7 +9,7 @@ the current run quickly, close the store and exit 0.
 
 The Scheduler class takes the runner, clock and wait function as
 arguments, so the loop is unit tested without network or real time.
-Like the CLI, the real thing needs root.
+Like the CLI, the real thing needs raw sockets (root or CAP_NET_RAW).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from probe.runner import (
     ProbeOptions,
     add_probe_options,
     apply_safety_caps,
-    require_root,
+    require_raw_sockets,
     run_once,
 )
 from probe.storage import ResultStore, StorageError, open_store
@@ -186,10 +186,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument(
         "--target",
         type=parse_target,
-        action="append",
+        action="extend",
+        nargs="+",
         required=True,
         metavar="HOST:PORT",
-        help="Target to probe (repeatable)",
+        help="Target(s) to probe; takes several and is repeatable",
     )
     p.add_argument(
         "--interval",
@@ -229,6 +230,8 @@ def _setup_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+    # Alembic logs every migration step at INFO on each startup.
+    logging.getLogger("alembic").setLevel(logging.WARNING)
 
 
 def main(argv=None) -> None:
@@ -238,7 +241,7 @@ def main(argv=None) -> None:
     if not db_url:
         print(f"error: no database: pass --db URL or set {DB_URL_ENV}", file=sys.stderr)
         sys.exit(1)
-    require_root("pathprobe-scheduler")
+    require_raw_sockets("pathprobe-scheduler")
     _setup_logging()
 
     try:

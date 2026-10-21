@@ -6,8 +6,8 @@ captures off to the pure functions in packets.py and stats.py to
 decide what they mean. Keeping I/O isolated here is what lets
 packets.py/stats.py/multipath.py be unit tested without root.
 
-Needs raw-socket privileges (run under sudo) on both macOS (BPF) and
-Linux.
+Needs raw-socket privileges on both macOS (BPF, run under sudo) and
+Linux (root or CAP_NET_RAW).
 """
 
 from __future__ import annotations
@@ -146,8 +146,10 @@ def _probe_one_ttl(
     bpf_filter = f"icmp or (tcp and host {dst_ip})"
     # Collect packets ourselves via prn: sniffer.results is only filled
     # in after stop(), and we need to look at replies while waiting.
+    # promisc=False: replies are addressed to us, and promiscuous mode
+    # would need CAP_NET_ADMIN on top of CAP_NET_RAW.
     captured = []
-    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append)
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False)
     sniffer.start()
     sent_times = {}
     try:

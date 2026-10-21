@@ -1,0 +1,102 @@
+# deploy/
+
+Runs `pathprobe-scheduler` as a hardened systemd service on a Linux
+probe host.
+
+| File | Installed to |
+| --- | --- |
+| `install.sh` | (run from the checkout) |
+| `pathprobe-scheduler.service` | `/etc/systemd/system/pathprobe-scheduler.service` |
+| `pathprobe.env.example` | `/etc/pathprobe/pathprobe.env` (only if missing) and `/etc/pathprobe/pathprobe.env.example` |
+
+## Requirements
+
+- Linux with systemd, Python >= 3.10 with `venv` (Debian/Ubuntu:
+  `apt install python3-venv`).
+- libpcap (Debian/Ubuntu: `libpcap0.8`): Scapy uses it to compile the
+  sniffer's BPF filter.
+- `rsync` is used to copy the repo if present (falls back to `tar`,
+  which doesn't remove files deleted from the repo).
+
+## Install / upgrade
+
+```sh
+sudo deploy/install.sh
+```
+
+It creates the `pathprobe` system user and group (no login shell),
+copies the repo to `/opt/pathprobe` (owned by root), builds
+`/opt/pathprobe/.venv` and installs pathprobe into it, installs the
+unit and the env file, and runs `systemctl daemon-reload`. It is
+idempotent and never overwrites an existing
+`/etc/pathprobe/pathprobe.env`. It does **not** enable or start the
+service:
+
+```sh
+sudoedit /etc/pathprobe/pathprobe.env
+sudo systemctl enable --now pathprobe-scheduler
+```
+
+To upgrade: pull, re-run `sudo deploy/install.sh`, then
+`sudo systemctl restart pathprobe-scheduler`. New settings in a later
+example file are not merged into your env file; compare with
+`/etc/pathprobe/pathprobe.env.example`.
+
+## Status and logs
+
+```sh
+systemctl status pathprobe-scheduler
+journalctl -u pathprobe-scheduler -f        # one line per run
+journalctl -u pathprobe-scheduler -b -p warning
+```
+
+Results land in `/var/lib/pathprobe/pathprobe.db` (the default
+`PATHPROBE_DB_URL`). To read them as an admin:
+
+```sh
+sudo sqlite3 /var/lib/pathprobe/pathprobe.db 'select id, started_at, dst, port, reached from runs order by id desc limit 10'
+```
+
+(Schema: `probe/storage/schema.py`.)
+
+## Design: non-root + CAP_NET_RAW
+
+Raw sockets (to send crafted SYNs and sniff ICMP/TCP replies) are the
+only privileged thing pathprobe does, so the service runs as the
+unprivileged `pathprobe` user with exactly one capability:
+
+- `AmbientCapabilities=CAP_NET_RAW` grants it;
+  `CapabilityBoundingSet=CAP_NET_RAW` and `NoNewPrivileges=yes` make
+  sure nothing else can ever be gained.
+- At startup the scheduler opens and closes an `AF_INET`/`SOCK_RAW` and
+  an `AF_PACKET` socket instead of checking for uid 0, so it works with
+  just the capability and fails fast with a clear message without it.
+- The sniffer does not use promiscuous mode (replies are addressed to
+  us), which would otherwise need `CAP_NET_ADMIN`.
+- `ProtectSystem=strict`: the whole filesystem is read-only except
+  `/var/lib/pathprobe` (`StateDirectory`), which also serves as the
+  user's home. `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`
+  and `ProtectControlGroups` hide the rest.
+- `RestrictAddressFamilies=AF_INET AF_PACKET AF_UNIX AF_NETLINK`: IPv4
+  probing, packet sniffing, local sockets (journal, resolver) and
+  netlink (interface/route lookups). No IPv6 sockets; pathprobe is
+  IPv4-only.
+- The env file is `640 root:pathprobe` in a `750` directory, so the DB
+  URL (which may contain a password) is readable only by root and the
+  service.
+
+A PostgreSQL `PATHPROBE_DB_URL` works too (install a driver into the
+venv, e.g. `sudo /opt/pathprobe/.venv/bin/pip install psycopg2-binary`).
+
+## Uninstall
+
+```sh
+sudo systemctl disable --now pathprobe-scheduler
+sudo rm /etc/systemd/system/pathprobe-scheduler.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/pathprobe
+sudo rm -rf /etc/pathprobe          # your settings
+sudo rm -rf /var/lib/pathprobe      # stored results -- back up first
+sudo userdel pathprobe              # also removes the group if it's the user's only one
+sudo groupdel pathprobe 2>/dev/null || true
+```

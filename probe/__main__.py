@@ -21,7 +21,7 @@ from probe.runner import (
     ProbeOptions,
     add_probe_options,
     apply_safety_caps,
-    require_root,
+    require_raw_sockets,
     run_once,
 )
 from probe.storage import StorageError, open_store
@@ -79,7 +79,7 @@ def _print_text(result: TraceResult) -> None:
 def main(argv=None) -> None:
     args = parse_args(argv)
     apply_safety_caps(args)
-    require_root()
+    require_raw_sockets()
 
     # Open (and migrate) the store before probing, so a bad --db URL
     # fails fast instead of after a full trace.

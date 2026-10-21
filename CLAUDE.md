@@ -50,7 +50,7 @@ Notes for working on pathprobe. See README.md for usage.
 - **One probe path:** `probe/runner.py:run_once()` is the only code that
   turns (target, options) into a TraceResult. Both `pathprobe`
   (`__main__.py`) and `pathprobe-scheduler` (`scheduler.py`) call it, and
-  share `add_probe_options` / `apply_safety_caps` / `require_root`.
+  share `add_probe_options` / `apply_safety_caps` / `require_raw_sockets`.
   Don't duplicate probing logic in a new entry point.
 - **Scheduler:** targets run sequentially; every run gets a fresh sport
   range that doesn't overlap recent runs (`SportPicker`); one failing
@@ -58,6 +58,28 @@ Notes for working on pathprobe. See README.md for usage.
   (`StorageError` messages are redacted for that). `Scheduler` takes the
   runner, clock and wait as arguments so the loop is tested without
   network or real time.
+- **Design rule: privileges = CAP_NET_RAW only, never "is root".**
+  `require_raw_sockets()` (`runner.py`) opens and closes an
+  `AF_INET`/`SOCK_RAW` and (Linux) an `AF_PACKET` socket instead of
+  checking `geteuid()`, so root and a non-root process with
+  `CAP_NET_RAW` both pass. The sniffer runs with `promisc=False`
+  (promisc would need `CAP_NET_ADMIN`). Don't add anything that needs
+  more privileges, writable paths outside the DB dir, or IPv6 sockets
+  without updating the systemd unit.
+  - Why: the production probe is `deploy/pathprobe-scheduler.service`:
+    user `pathprobe`, `AmbientCapabilities`/`CapabilityBoundingSet=
+    CAP_NET_RAW`, `NoNewPrivileges`, `ProtectSystem=strict` (only
+    `/var/lib/pathprobe` writable via `StateDirectory`),
+    `RestrictAddressFamilies=AF_INET AF_PACKET AF_UNIX AF_NETLINK`.
+  - Settings come from `/etc/pathprobe/pathprobe.env` (640
+    root:pathprobe; may hold a DB password). `--target` takes several
+    values so the unit can pass `--target $PATHPROBE_TARGETS`.
+  - `deploy/install.sh` (sudo, idempotent) creates the user, copies the
+    repo to `/opt/pathprobe`, builds its venv, installs unit + env
+    (never overwrites an existing env file), daemon-reloads, and does
+    not enable/start. Status: `systemctl status pathprobe-scheduler`;
+    logs: `journalctl -u pathprobe-scheduler` (stdout; the `alembic`
+    logger is set to WARNING). Details/uninstall: `deploy/README.md`.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.

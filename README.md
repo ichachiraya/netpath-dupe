@@ -8,9 +8,9 @@ one flow's serial hop list. Also flags hops whose loss pattern looks
 like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
 
 Phase 1: the `pathprobe` CLI. Phase 2 (in progress): result storage
-(`--db`) and `pathprobe-scheduler`. Everything else in the tree
-(`server/`, `probe/uploader.py`, `deploy/`) is a stub for later phases -- see the
-docstring/comments in each for what's planned.
+(`--db`), `pathprobe-scheduler` and its systemd service (`deploy/`).
+Everything else in the tree (`server/`, `probe/uploader.py`) is a stub
+for later phases -- see the docstring/comments in each for what's planned.
 
 ## Status
 
@@ -35,8 +35,10 @@ Phase 2:
 - **Storage** (`--db`, SQLite/PostgreSQL via `probe/storage/`): done,
   unit tested on SQLite only; not yet tested against a real PostgreSQL.
 - **Scheduler** (`pathprobe-scheduler`): done and unit tested with a
-  fake runner/clock; not yet run against a real network. No systemd
-  unit yet (`deploy/` is still a stub).
+  fake runner/clock; not yet run against a real network.
+- **systemd service** (`deploy/`, non-root with `CAP_NET_RAW`): written
+  and `systemd-analyze verify`-checked, not yet installed or run on a
+  real host.
 
 ## Install
 
@@ -79,7 +81,7 @@ sudo PATHPROBE_DB_URL=sqlite:///data/pathprobe.db \
 ```
 
 ```
-pathprobe-scheduler --target HOST:PORT [--target HOST:PORT ...]
+pathprobe-scheduler --target HOST:PORT [HOST:PORT ...] [--target ...]
                     [--interval 300] [--db URL] [--once]
                     [--flows 3] [--probes-per-hop 3] [--max-ttl 30]
                     [--timeout 1.0] [--delay 0.05] [--i-know-what-im-doing]
@@ -100,7 +102,22 @@ pathprobe-scheduler --target HOST:PORT [--target HOST:PORT ...]
   `target=1.1.1.1:443 run_id=12 reached=yes hops=7 duration=9.3s`.
 - SIGINT/SIGTERM stop the current run quickly, close the store, exit 0.
 - `--once` runs a single cycle and exits. Same probe defaults, safety
-  caps and root requirement as `pathprobe`. Also `python -m probe.scheduler`.
+  caps and raw-socket requirement as `pathprobe`. Also `python -m probe.scheduler`.
+
+### Running as a service (Linux)
+
+```sh
+sudo deploy/install.sh                       # user, /opt/pathprobe, venv, unit; doesn't start it
+sudoedit /etc/pathprobe/pathprobe.env        # targets, interval, probe flags, DB URL
+sudo systemctl enable --now pathprobe-scheduler
+systemctl status pathprobe-scheduler
+journalctl -u pathprobe-scheduler -f
+```
+
+The service runs as the unprivileged `pathprobe` user with only
+`CAP_NET_RAW`, heavily sandboxed, and stores results in
+`/var/lib/pathprobe/pathprobe.db`. Design, upgrade and uninstall:
+[`deploy/README.md`](deploy/README.md).
 
 ## Saving results
 
@@ -128,14 +145,18 @@ Code uses storage only through `probe.storage.open_store(url)` and the
 so the backend can change (PostgreSQL on a central server, HTTPS
 upload) without touching probe code.
 
-## Why sudo
+## Why sudo (or CAP_NET_RAW)
 
 pathprobe crafts raw TCP SYN packets with custom TTLs and sniffs raw
-ICMP/TCP replies with Scapy. That needs raw-socket access on both
-macOS (via BPF devices, `/dev/bpf*`) and Linux (`CAP_NET_RAW`), which
-in practice means running as root. The CLI checks `os.geteuid()` up
-front and refuses to run without it, printing the exact `sudo`
-command to re-run.
+ICMP/TCP replies with Scapy. That needs raw-socket access: on macOS
+via BPF devices (`/dev/bpf*`, i.e. root), on Linux `CAP_NET_RAW`
+(root, or a non-root process granted just that capability, as the
+systemd service does). Both commands check this up front by opening
+and closing a raw `AF_INET` socket (plus an `AF_PACKET` socket on
+Linux) rather than checking the uid, and refuse to run without it,
+printing the exact `sudo` command to re-run. The sniffer doesn't use
+promiscuous mode (replies are addressed to us), so `CAP_NET_ADMIN`
+is not needed.
 
 Everything *except* `probe/tracer.py`, `probe/multipath.py`'s network
 call, and `probe/__main__.py` is pure Python with no I/O, and the test
@@ -224,5 +245,3 @@ Not yet run end to end.
 - Some NATs rewrite or zero the IPv4 ID. Hops behind them can't be
   matched and show up as timeouts.
 - No IPv6 support: the probe ID lives in the IPv4 ID field.
-- The CLI checks `os.geteuid()` for root. Running as a non-root service
-  with `CAP_NET_RAW` will need that check changed.

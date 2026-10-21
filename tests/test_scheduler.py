@@ -222,6 +222,13 @@ def test_parse_args_defaults_and_repeatable_target():
     assert args.db is None and args.once is False
 
 
+def test_target_takes_several_values():
+    # The systemd unit passes `--target $PATHPROBE_TARGETS`, which
+    # systemd splits into one word per target.
+    args = parse_args(["--target", "a:443", "b:80", "--target", "c:22"])
+    assert args.target == [Target("a", 443), Target("b", 80), Target("c", 22)]
+
+
 def test_parse_args_requires_target():
     with pytest.raises(SystemExit):
         parse_args([])
@@ -253,7 +260,7 @@ def test_main_once_end_to_end_with_env_db(monkeypatch, tmp_path, caplog):
     """Full main(): env DB URL, --once, real SQLite store, fake probe."""
     url = f"sqlite:///{tmp_path / 'sched.db'}"
     monkeypatch.setenv("PATHPROBE_DB_URL", url)
-    monkeypatch.setattr(sched, "require_root", lambda prog: None)
+    monkeypatch.setattr(sched, "require_raw_sockets", lambda prog: None)
     monkeypatch.setattr(sched.signal, "signal", lambda *a: None)  # leave pytest's handlers alone
     seen = []
 
@@ -267,6 +274,7 @@ def test_main_once_end_to_end_with_env_db(monkeypatch, tmp_path, caplog):
 
     assert [(h, p, f) for h, p, f, _ in seen] == [("192.0.2.1", 443, 2), ("192.0.2.2", 80, 2)]
     assert url not in caplog.text and "sched.db" not in caplog.text
+    assert logging.getLogger("alembic").level == logging.WARNING
     store = open_store(url)
     try:
         assert sorted(r["dst"] for r in store.list_runs()) == ["192.0.2.1", "192.0.2.2"]
@@ -283,7 +291,7 @@ def test_sigterm_stops_loop_and_exits_cleanly(monkeypatch, tmp_path, caplog):
     from probe import tracer
 
     url = f"sqlite:///{tmp_path / 'sched.db'}"
-    monkeypatch.setattr(sched, "require_root", lambda prog: None)
+    monkeypatch.setattr(sched, "require_raw_sockets", lambda prog: None)
     seen = []
 
     def fake_run_once(host, port, options, sport_base):

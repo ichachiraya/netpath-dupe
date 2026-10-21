@@ -1,0 +1,53 @@
+# pathprobe-scheduler as a hardened systemd service.
+#
+# Installed by deploy/install.sh to /etc/systemd/system/. Runs as the
+# unprivileged `pathprobe` system user; the only privilege it gets is
+# CAP_NET_RAW (raw sockets to send probes and sniff replies). Settings
+# come from /etc/pathprobe/pathprobe.env (see pathprobe.env.example).
+
+[Unit]
+Description=pathprobe scheduler (multi-flow TCP SYN traceroute on an interval)
+Documentation=file:///opt/pathprobe/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pathprobe
+Group=pathprobe
+EnvironmentFile=/etc/pathprobe/pathprobe.env
+# $PATHPROBE_TARGETS and $PATHPROBE_EXTRA_ARGS are split on whitespace
+# (one word per target / flag); ${...} values are passed as one word.
+ExecStart=/opt/pathprobe/.venv/bin/pathprobe-scheduler \
+    --target $PATHPROBE_TARGETS \
+    --interval ${PATHPROBE_INTERVAL} \
+    --flows ${PATHPROBE_FLOWS} \
+    --probes-per-hop ${PATHPROBE_PROBES_PER_HOP} \
+    --max-ttl ${PATHPROBE_MAX_TTL} \
+    $PATHPROBE_EXTRA_ARGS
+Restart=on-failure
+RestartSec=30
+
+# /var/lib/pathprobe, owned by pathprobe; holds the SQLite DB.
+StateDirectory=pathprobe
+StateDirectoryMode=0750
+
+# Logs: stdout -> journal (journalctl -u pathprobe-scheduler).
+StandardOutput=journal
+StandardError=journal
+
+# Raw sockets, and nothing else.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+
+# Sandboxing.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_PACKET AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
