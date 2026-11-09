@@ -31,8 +31,20 @@ Notes for working on pathprobe. See README.md for usage.
   arrived.
 - **Local network check / probe status.** `run_once()` first calls
   `tracer.refresh_routes()` (`conf.route.resync()`; Scapy otherwise
-  keeps the table it read at import) and `tracer.local_network_error()`
-  (route exists + next-hop MAC resolves via ARP). If that fails nothing
+  keeps the table it read at import) and `tracer.local_network_error()`.
+  That check reports down only for: no route, no carrier
+  (`/sys/class/net/<if>/carrier` = 0 or unreadable; a missing file,
+  e.g. macOS, counts as unknown, not down), or no valid kernel
+  neighbour entry (`/proc/net/arp` flag ATF_COM, i.e. REACHABLE/STALE/
+  DELAY/PROBE/permanent) AND `ARP_TRIES`=3 failed Scapy ARPs.
+  - Why: Scapy has its own ARP cache (empty in a new process) and
+    ignores the kernel's. After a restart, Scapy's 2 s ARP to the
+    (Cisco HSRP) gateway went unanswered for ~60 s while ping worked,
+    so a single attempt gave a false "down". A kernel entry is copied
+    into Scapy's cache (`conf.netcache.arp_cache`, the one
+    `getmacbyip` reads), so probes don't go to broadcast either.
+  - All lookups are injectable; tests never read the real /proc or
+    /sys. If the check fails nothing
   is probed and the TraceResult has `probe_status="local_network_down"`,
   a `probe_status_reason` and no flows; it is still saved, and the
   scheduler logs one line `local network down: <reason>, skipping
@@ -41,7 +53,9 @@ Notes for working on pathprobe. See README.md for usage.
   gets that status if every flow did). Status values are `STATUS_*` in
   `probe/models.py`; `runs.probe_status` (migration 0002, default
   "ok") exposes it in `list_runs`/`get_run`. tracer.py filters Scapy's
-  "MAC address to reach destination not found" warning.
+  "MAC address to reach destination not found" warning, also in the
+  "more MAC address ..." form (Scapy's `ScapyFreqFilter` runs first and
+  adds that prefix to the 3rd warning in a burst).
 - Each run picks fresh random source ports (unless `--sport-base` is
   given), so firewall state left over from earlier runs can't collide.
 - **Design rule: storage only via `ResultStore`.** Code outside
@@ -90,7 +104,10 @@ Notes for working on pathprobe. See README.md for usage.
   - `deploy/install.sh` (sudo, idempotent) creates the user, copies the
     repo to `/opt/pathprobe`, builds its venv, installs unit + env
     (never overwrites an existing env file), daemon-reloads, and does
-    not enable/start. Status: `systemctl status pathprobe-scheduler`;
+    not enable/start. It copies the *working tree*, so it warns if
+    `git status` isn't clean, and it force-reinstalls pathprobe
+    (`--force-reinstall --no-deps`) because pip may skip reinstalling
+    a package whose version (0.1.0) didn't change. Status: `systemctl status pathprobe-scheduler`;
     logs: `journalctl -u pathprobe-scheduler` (stdout; the `alembic`
     logger is set to WARNING). Details/uninstall: `deploy/README.md`.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,

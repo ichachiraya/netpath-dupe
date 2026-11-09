@@ -57,7 +57,9 @@ the skips being the PostgreSQL store tests):
   before `4390bf7`, so the running service has no `probe_status` and
   no network pre-check. To redeploy, re-run `sudo deploy/install.sh`
   and `sudo systemctl restart pathprobe-scheduler`. Migration 0002 runs
-  automatically.
+  automatically. Deploy the follow-up fix too (kernel ARP table check,
+  see [Probe status](#probe-status)). Without it, a restart can log a
+  false `local network down`.
 
 Next: redeploy and confirm a `local network down` log line by
 unplugging the network; run the store tests against PostgreSQL; then
@@ -218,12 +220,25 @@ offline" separately from a real path outage:
   reached).
 - `local_network_down`: before probing, Scapy's routing table is
   re-read (so a cable unplugged/replugged, or a service started before
-  the network was up, is noticed) and the route to the target and the
-  next hop's MAC (ARP) are checked. If either fails nothing is sent:
-  the run is saved with no flows/hops and the reason in
-  `result.probe_status_reason` (e.g. `no route to 1.1.1.1`, `no ARP
-  reply from next hop 192.168.1.1 on eth0`). Scapy's repeated "MAC
-  address to reach destination not found" warnings are silenced.
+  the network was up, is noticed). The network counts as down, and
+  nothing is sent, only if:
+  - there is no route to the target (`no route to 1.1.1.1`),
+  - the outgoing interface has no carrier according to
+    `/sys/class/net/<if>/carrier` (`no carrier on eth0`), or
+  - the kernel's neighbour table (`/proc/net/arp`) has no valid entry
+    for the next hop *and* Scapy's own ARP gets no answer in 3 tries of
+    2 s (`no ARP reply from next hop 192.168.1.1 on eth0 (3 tries, no
+    kernel neighbour entry)`).
+
+  The run is still saved, with no flows/hops and the reason in
+  `result.probe_status_reason`. A valid kernel entry (REACHABLE, STALE,
+  DELAY, PROBE or static) counts as up and is copied into Scapy's ARP
+  cache. Scapy keeps its own cache, which is empty in a newly started
+  process, so before this a single unanswered Scapy ARP right after a
+  restart flagged a working network as down, and the probes went to
+  the broadcast MAC. Scapy's repeated "MAC address to reach
+  destination not found" warnings are silenced, including the
+  "more MAC address ..." form its rate limiter produces.
 - `no_reply_from_first_hops`: within a flow, if TTL 1 and TTL 2 both
   get no reply at all, that flow stops there (flow `status` is
   `no_reply_from_first_hops`) instead of waiting out every TTL. The run

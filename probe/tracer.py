@@ -38,16 +38,36 @@ POLL_INTERVAL = 0.015
 STOP = threading.Event()
 
 
+_NO_MAC_WARNING = "MAC address to reach destination not found"
+
+
 class _DropNoMacWarning(logging.Filter):
     """Drops Scapy's "MAC address to reach destination not found"
     warning, which it repeats for every probe while the local network
-    is down. local_network_error() reports that case once instead."""
+    is down. local_network_error() reports that case once instead.
+
+    Scapy's own rate limiter (ScapyFreqFilter, added to the same logger
+    before ours, so it runs first) rewrites the last warning of a burst
+    to "more MAC address ...", so both forms are matched.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return not str(record.msg).startswith("MAC address to reach destination not found")
+        msg = str(record.msg)
+        if msg.startswith("more "):
+            msg = msg[len("more "):]
+        return not msg.startswith(_NO_MAC_WARNING)
 
 
 logging.getLogger("scapy.runtime").addFilter(_DropNoMacWarning())
+
+# Scapy ARP attempts (2 s timeout each) before the next hop counts as
+# unreachable, when the kernel's neighbour table has no valid entry.
+ARP_TRIES = 3
+
+# /proc/net/arp flag ATF_COM: the kernel sets it exactly for NUD_VALID
+# states (REACHABLE, STALE, DELAY, PROBE, and PERMANENT/NOARP entries),
+# and not for INCOMPLETE/FAILED.
+_ATF_COM = 0x2
 
 
 def refresh_routes() -> None:
@@ -60,20 +80,80 @@ def refresh_routes() -> None:
     conf.route.resync()
 
 
+def kernel_neighbor_mac(ip: str, iface: str, path: str = "/proc/net/arp") -> Optional[str]:
+    """The MAC the kernel's neighbour table has for ip on iface, if the
+    entry is valid (REACHABLE/STALE/DELAY/PROBE/permanent), else None.
+
+    None too when the table can't be read (e.g. macOS: no /proc).
+    """
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()[1:]  # skip the header
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6 or fields[0] != ip or fields[5] != iface:
+            continue
+        try:
+            flags = int(fields[2], 16)
+        except ValueError:
+            continue
+        mac = fields[3].lower()
+        if flags & _ATF_COM and mac != "00:00:00:00:00:00":
+            return mac
+    return None
+
+
+def iface_has_carrier(iface: str, sys_class_net: str = "/sys/class/net") -> Optional[bool]:
+    """True/False from /sys/class/net/<iface>/carrier, None if unknown
+    (no such file, e.g. macOS). Reading it fails with EINVAL while the
+    interface is administratively down, which also means no carrier.
+    """
+    path = f"{sys_class_net}/{iface}/carrier"
+    try:
+        with open(path) as f:
+            return f.read().strip() == "1"
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+
+
+def _seed_scapy_arp_cache(ip: str, mac: str) -> None:
+    # The same cache getmacbyip() reads (scapy.layers.l2._arp_cache).
+    conf.netcache.arp_cache[ip] = mac
+
+
 def local_network_error(
     dst_ip: str,
     route: Optional[Callable] = None,
     resolve_mac: Optional[Callable[[str], Optional[str]]] = None,
+    kernel_mac: Optional[Callable[[str, str], Optional[str]]] = None,
+    carrier: Optional[Callable[[str], Optional[bool]]] = None,
+    seed_mac: Optional[Callable[[str, str], None]] = None,
+    arp_tries: int = ARP_TRIES,
 ) -> Optional[str]:
     """Check the probe's own network can reach dst_ip's next hop.
 
-    Returns None if there is a route and the next hop's MAC resolves
-    (via ARP, which sends a packet if it isn't cached), else a short
-    reason. route/resolve_mac default to Scapy's and are injectable
-    for tests.
+    Returns None if the network looks usable, else a short reason. It
+    counts as down only if there is no route, the outgoing interface
+    has no carrier, or the kernel's neighbour table has no valid entry
+    for the next hop AND Scapy's own ARP fails arp_tries times.
+
+    The kernel table is checked first: Scapy keeps its own ARP cache,
+    which starts empty in a new process, and a single unanswered 2 s
+    Scapy ARP right after a restart used to mark a working network as
+    down. A valid kernel entry is copied into Scapy's cache, so the
+    probes go to the gateway's MAC instead of broadcast.
+
+    All lookups default to the real ones and are injectable for tests.
     """
     route = route or conf.route.route
     resolve_mac = resolve_mac or getmacbyip
+    kernel_mac = kernel_mac or kernel_neighbor_mac
+    carrier = carrier or iface_has_carrier
+    seed_mac = seed_mac or _seed_scapy_arp_cache
     try:
         iface, src, gw = route(dst_ip, verbose=0)
     except OSError as exc:
@@ -81,11 +161,19 @@ def local_network_error(
     # Scapy's "no route" answer is (loopback, "0.0.0.0", "0.0.0.0").
     if src == "0.0.0.0":
         return f"no route to {dst_ip}"
+    if carrier(iface) is False:
+        return f"no carrier on {iface}"
     next_hop = dst_ip if gw == "0.0.0.0" else gw
+    mac = kernel_mac(next_hop, iface)
+    if mac is not None:
+        seed_mac(next_hop, mac)
+        return None
     # getmacbyip follows the route itself, so it ARPs for next_hop.
-    if resolve_mac(dst_ip) is None:
-        return f"no ARP reply from next hop {next_hop} on {iface}"
-    return None
+    for _ in range(arp_tries):
+        if resolve_mac(dst_ip) is not None:
+            return None
+        _raise_if_stopped()
+    return f"no ARP reply from next hop {next_hop} on {iface} ({arp_tries} tries, no kernel neighbour entry)"
 
 
 def _raise_if_stopped() -> None:

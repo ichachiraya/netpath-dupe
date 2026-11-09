@@ -165,38 +165,196 @@ def _route(iface="eth0", src="192.168.1.10", gw="192.168.1.1"):
     return route
 
 
-def test_local_network_ok_when_route_and_mac_resolve():
-    asked = []
-    mac = lambda ip: asked.append(ip) or "aa:bb:cc:dd:ee:ff"
-    assert tracer.local_network_error(DST_IP, route=_route(), resolve_mac=mac) is None
-    assert asked == [DST_IP]  # getmacbyip follows the route to the gateway itself
+GW_MAC = "00:00:0c:9f:f0:01"
+
+
+class _Arp:
+    """Fake Scapy getmacbyip: answers from the given list in order
+    (None = no reply), and records every call."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, ip):
+        self.calls.append(ip)
+        return self.answers.pop(0) if self.answers else None
+
+
+def _must_not(what):
+    def fail(*args):
+        raise AssertionError(f"{what} should not be called")
+
+    return fail
+
+
+def _check(dst=DST_IP, route=None, resolve_mac=None, kernel_mac=None, carrier=None, seeded=None):
+    """local_network_error with every lookup faked. Defaults: route via
+    192.168.1.1 on eth0, carrier up, empty kernel table, Scapy ARP never
+    answers. seeded collects (ip, mac) copied into Scapy's cache."""
+    seeded = seeded if seeded is not None else []
+    return tracer.local_network_error(
+        dst,
+        route=route or _route(),
+        resolve_mac=resolve_mac or _Arp(),
+        kernel_mac=kernel_mac or (lambda ip, iface: None),
+        carrier=carrier or (lambda iface: True),
+        seed_mac=lambda ip, mac: seeded.append((ip, mac)),
+    )
 
 
 def test_local_network_down_without_route():
-    def must_not_arp(ip):
-        raise AssertionError("ARP without a route")
-
-    reason = tracer.local_network_error(
-        DST_IP, route=_route(iface="lo", src="0.0.0.0", gw="0.0.0.0"), resolve_mac=must_not_arp
+    reason = _check(
+        route=_route(iface="lo", src="0.0.0.0", gw="0.0.0.0"),
+        resolve_mac=_must_not("ARP"),
+        kernel_mac=_must_not("kernel table"),
+        carrier=_must_not("carrier"),
     )
     assert reason == f"no route to {DST_IP}"
-
-
-def test_local_network_down_when_gateway_mac_does_not_resolve():
-    reason = tracer.local_network_error(DST_IP, route=_route(), resolve_mac=lambda ip: None)
-    assert reason == "no ARP reply from next hop 192.168.1.1 on eth0"
-
-
-def test_local_network_down_on_link_target_names_target_as_next_hop():
-    reason = tracer.local_network_error("192.168.1.20", route=_route(gw="0.0.0.0"), resolve_mac=lambda ip: None)
-    assert reason == "no ARP reply from next hop 192.168.1.20 on eth0"
 
 
 def test_local_network_down_when_route_lookup_fails():
     def route(dst, verbose=0):
         raise OSError("netlink gone")
 
-    assert "route lookup" in tracer.local_network_error(DST_IP, route=route, resolve_mac=lambda ip: "x")
+    assert "route lookup" in _check(route=route)
+
+
+def test_local_network_down_without_carrier_even_if_kernel_has_mac():
+    # A cached kernel entry survives unplugging; carrier is checked first.
+    reason = _check(
+        carrier=lambda iface: False,
+        kernel_mac=lambda ip, iface: GW_MAC,
+        resolve_mac=_must_not("ARP"),
+    )
+    assert reason == "no carrier on eth0"
+
+
+def test_carrier_unknown_does_not_count_as_down():
+    # e.g. macOS, no /sys/class/net
+    assert _check(carrier=lambda iface: None, resolve_mac=_Arp(GW_MAC)) is None
+
+
+def test_kernel_neighbour_entry_means_up_and_seeds_scapy_without_arp():
+    asked, seeded = [], []
+
+    def kernel(ip, iface):
+        asked.append((ip, iface))
+        return GW_MAC
+
+    assert _check(kernel_mac=kernel, resolve_mac=_must_not("ARP"), seeded=seeded) is None
+    assert asked == [("192.168.1.1", "eth0")]  # the gateway, not the target
+    assert seeded == [("192.168.1.1", GW_MAC)]
+
+
+def test_on_link_target_looks_up_target_itself_in_kernel_table():
+    seeded = []
+    assert _check("192.168.1.20", route=_route(gw="0.0.0.0"),
+                  kernel_mac=lambda ip, iface: "aa:bb:cc:00:00:20", seeded=seeded) is None
+    assert seeded == [("192.168.1.20", "aa:bb:cc:00:00:20")]
+
+
+def test_no_kernel_entry_scapy_arp_first_try_ok():
+    arp = _Arp(GW_MAC)
+    assert _check(resolve_mac=arp) is None
+    assert arp.calls == [DST_IP]  # getmacbyip follows the route to the gateway itself
+
+
+def test_no_kernel_entry_scapy_arp_ok_on_third_try():
+    # The restart case: Scapy's first ARPs go unanswered, then one works.
+    arp = _Arp(None, None, GW_MAC)
+    assert _check(resolve_mac=arp) is None
+    assert len(arp.calls) == 3
+
+
+def test_down_only_after_three_failed_arps_and_no_kernel_entry():
+    arp = _Arp()
+    reason = _check(resolve_mac=arp)
+    assert len(arp.calls) == tracer.ARP_TRIES == 3
+    assert reason == "no ARP reply from next hop 192.168.1.1 on eth0 (3 tries, no kernel neighbour entry)"
+
+
+def test_down_on_link_target_names_target_as_next_hop():
+    reason = _check("192.168.1.20", route=_route(gw="0.0.0.0"))
+    assert reason.startswith("no ARP reply from next hop 192.168.1.20 on eth0")
+
+
+def test_arp_retries_stop_on_stop_flag():
+    def arp(ip):
+        tracer.STOP.set()
+        return None
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _check(resolve_mac=arp)
+    finally:
+        tracer.STOP.clear()
+
+
+# kernel_neighbor_mac reads /proc/net/arp; the Flags column is 0x2
+# (ATF_COM) for REACHABLE/STALE/DELAY/PROBE, 0x6 for permanent, 0x0 for
+# INCOMPLETE/FAILED.
+PROC_NET_ARP = """\
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.1.1      0x1         0x2         00:00:0C:9F:F0:01     *        eth0
+192.168.1.2      0x1         0x0         00:00:00:00:00:00     *        eth0
+192.168.1.3      0x1         0x0         aa:bb:cc:dd:ee:03     *        eth0
+192.168.1.4      0x1         0x6         aa:bb:cc:dd:ee:04     *        eth0
+10.0.0.1         0x1         0x2         aa:bb:cc:dd:ee:05     *        eth1
+"""
+
+
+@pytest.fixture
+def proc_arp(tmp_path):
+    p = tmp_path / "arp"
+    p.write_text(PROC_NET_ARP)
+    return str(p)
+
+
+@pytest.mark.parametrize("ip,iface,expected", [
+    ("192.168.1.1", "eth0", "00:00:0c:9f:f0:01"),  # valid, MAC normalised to lower case
+    ("192.168.1.2", "eth0", None),                 # incomplete
+    ("192.168.1.3", "eth0", None),                 # failed (stale MAC, flag cleared)
+    ("192.168.1.4", "eth0", "aa:bb:cc:dd:ee:04"),  # permanent
+    ("10.0.0.1", "eth0", None),                    # entry is on another interface
+    ("192.168.1.99", "eth0", None),                # no entry
+])
+def test_kernel_neighbor_mac(proc_arp, ip, iface, expected):
+    assert tracer.kernel_neighbor_mac(ip, iface, path=proc_arp) == expected
+
+
+def test_kernel_neighbor_mac_without_proc(tmp_path):
+    assert tracer.kernel_neighbor_mac("192.168.1.1", "eth0", path=str(tmp_path / "missing")) is None
+
+
+@pytest.mark.parametrize("content,expected", [("1\n", True), ("0\n", False)])
+def test_iface_has_carrier(tmp_path, content, expected):
+    (tmp_path / "eth0").mkdir()
+    (tmp_path / "eth0" / "carrier").write_text(content)
+    assert tracer.iface_has_carrier("eth0", sys_class_net=str(tmp_path)) is expected
+
+
+def test_iface_carrier_unknown_without_sysfs(tmp_path):
+    assert tracer.iface_has_carrier("eth0", sys_class_net=str(tmp_path)) is None
+
+
+def test_iface_carrier_read_error_means_no_carrier(monkeypatch):
+    # The kernel answers EINVAL while the interface is admin down.
+    def fake_open(path, *a, **k):
+        raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert tracer.iface_has_carrier("eth0") is False
+
+
+def test_seed_goes_into_the_cache_getmacbyip_reads():
+    from scapy.layers import l2
+
+    tracer._seed_scapy_arp_cache("192.0.2.77", "aa:bb:cc:dd:ee:77")
+    try:
+        assert l2._arp_cache.get("192.0.2.77") == "aa:bb:cc:dd:ee:77"
+    finally:
+        del l2._arp_cache["192.0.2.77"]
 
 
 def test_refresh_routes_resyncs_scapy_table(monkeypatch):
@@ -214,6 +372,28 @@ def test_scapy_no_mac_warning_is_silenced_but_others_are_not(caplog):
         warning("some other scapy warning %d", 1)
     assert "MAC address" not in caplog.text
     assert "some other scapy warning 1" in caplog.text
+
+
+def test_scapy_more_mac_warning_is_silenced_too(caplog):
+    # Scapy's rate limiter turns the 3rd identical warning within its
+    # threshold into "more MAC address ..."; that form must be dropped.
+    from scapy.error import warning
+
+    with caplog.at_level(logging.WARNING, logger="scapy.runtime"):
+        for _ in range(3):
+            warning("MAC address to reach destination not found. Using broadcast.")
+    assert "MAC address" not in caplog.text
+
+
+@pytest.mark.parametrize("msg,kept", [
+    ("MAC address to reach destination not found. Using broadcast.", False),
+    ("more MAC address to reach destination not found. Using broadcast.", False),
+    ("more some other warning", True),
+    ("Found MAC address to reach destination not found", True),
+])
+def test_no_mac_filter_matches_both_forms(msg, kept):
+    record = logging.LogRecord("scapy.runtime", logging.WARNING, __file__, 1, msg, None, None)
+    assert tracer._DropNoMacWarning().filter(record) is kept
 
 
 # --- run_flow early stop (fake _probe_one_ttl, nothing sent) ----------------

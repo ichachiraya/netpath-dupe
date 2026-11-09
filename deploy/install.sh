@@ -31,6 +31,22 @@ if ! getent passwd "$USER_NAME" >/dev/null; then
         --no-create-home --shell "$NOLOGIN" "$USER_NAME"
 fi
 
+# The working tree is copied as is, not a commit, so say what's in it.
+# safe.directory: git refuses a repo owned by another user when run as
+# root, and this script runs under sudo.
+if command -v git >/dev/null && git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    rgit() { git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"; }
+    echo "==> source: $REPO_DIR at commit $(rgit rev-parse --short HEAD)"
+    DIRTY=$(rgit status --porcelain)
+    if [ -n "$DIRTY" ]; then
+        echo "WARNING: the working tree has uncommitted changes or untracked files." >&2
+        echo "WARNING: they are installed too (the working tree is copied, not the commit):" >&2
+        echo "$DIRTY" | sed 's/^/    /' >&2
+    fi
+else
+    echo "==> source: $REPO_DIR (not a git checkout, can't check for uncommitted changes)"
+fi
+
 echo "==> copy $REPO_DIR to $PREFIX"
 if [ "$REPO_DIR" != "$PREFIX" ]; then
     mkdir -p "$PREFIX"
@@ -57,7 +73,12 @@ if [ ! -x "$PREFIX/.venv/bin/python" ]; then
 fi
 "$PREFIX/.venv/bin/pip" install --quiet --upgrade pip
 # Non-editable install, so the service runs code from site-packages.
+# First pass installs/upgrades the dependencies. pip may skip our
+# package when its version is unchanged (it usually is: 0.1.0), so the
+# second pass force-reinstalls just pathprobe to always get the copied
+# code.
 "$PREFIX/.venv/bin/pip" install --quiet --upgrade "$PREFIX"
+"$PREFIX/.venv/bin/pip" install --quiet --force-reinstall --no-deps "$PREFIX"
 rm -rf "$PREFIX/build" "$PREFIX"/*.egg-info
 
 echo "==> config $CONF_DIR"

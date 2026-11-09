@@ -38,7 +38,16 @@ sudo systemctl enable --now pathprobe-scheduler
 ```
 
 To upgrade: pull, re-run `sudo deploy/install.sh`, then
-`sudo systemctl restart pathprobe-scheduler`. New settings in a later
+`sudo systemctl restart pathprobe-scheduler`.
+
+- install.sh copies the **working tree**, not a commit. It prints the
+  commit it's installing from and a warning listing any uncommitted
+  or untracked files, because those get installed too.
+- pathprobe is always force-reinstalled (`pip install
+  --force-reinstall --no-deps`), even if the version number didn't
+  change. Dependencies are only upgraded, not force-reinstalled.
+- To check what's installed:
+  `cmp probe/tracer.py /opt/pathprobe/.venv/lib/python3*/site-packages/probe/tracer.py`. New settings in a later
 example file are not merged into your env file; compare with
 `/etc/pathprobe/pathprobe.env.example`.
 
