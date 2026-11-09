@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status: phases 0-3 built. Next: a demo of phases 0-3 on production, then phase 4 (needs approval). Each later phase
+Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do), 4a built. Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -162,7 +162,7 @@ from the last runs after a restart. Built in phase 2.
 | 2 | Retention (3); per-destination rate limit (4); port ranges moved (1); block detection (6); mode per target (migration 0004: Quick default / Fixed / Full discovery); Quick adaptive; form with mode + one-line explanations; busy meter from mode and flow count; **UI redesign** (below). | **built 2026-11-09** | approved |
 | 3 | Fixed flows: flows field + hint. Schema already there from phase 2. | **built 2026-11-09** | approved |
 | — | **Demo of phases 0-3.** | | demo |
-| 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | 4-5 days | approval |
+| 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | **built 2026-11-09** | approved |
 | 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | 2-3 days | approval |
 | 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | 4-5 days | approval |
 | 4d | Full-MDA fallback where MDA-Lite's assumptions fail. | 2-3 days | approval |
@@ -237,8 +237,23 @@ results from the first minutes.
   match exactly, the rest within 1.
 - Whole-trace stopping points (Veitch et al., INFOCOM 2009, Table I),
   5% failure budget for the whole graph: n1 = 9, n2 = 17, n4 = 33, as
-  quoted by the MDA-Lite paper. The full table must be copied from the
-  paper (or computed with its method) and pinned in a test in 4a.
+  quoted by the MDA-Lite paper.
+- **Settled in 4a:** both tables come from one formula, Diamond-Miner's
+  `stopping_point`: n_k = ceil(ln(eps / k) / ln((k - 1) / k)), k = next
+  hops hypothesised. eps = 0.05 gives 6, 11, 16, 21, 27, 33 (IMC 2007,
+  exactly) and Diamond-Miner's own examples (57 for k = 11, 765 for
+  k = 101). eps = 1 - 0.95^(1/13) = 0.0039 (95% spread over ~13 routers)
+  gives 9, 17, 25, 33, 41, 49 = Veitch's values. `probe/mda.py` uses
+  the latter (NODE_EPS); `tests/test_mda.py` pins both. Source:
+  https://dioptra-io.github.io/diamond-miner/reference/helpers
+- 4a as built (`probe/mda.py`, simulator `probe/mda_sim.py`): hop by
+  hop, reusing flows from the previous hop; each router at the previous
+  hop gets at least one flow traced on (so joins are seen); the meshing
+  test traces phi = 2 flows per router; lost probes are resent twice;
+  3 silent hops in a row stop it. Measured on 500 random uniform,
+  unmeshed topologies: links missed in 1 run (0.2%), median 109 probes,
+  max 304. The simulator needed a real hash (blake2b): with CRC32 two
+  routers' choices for one flow were correlated, which hid cross-links.
 - MDA-Lite (Vermeulen et al., 2018): about 70% of MDA's probes on
   10,000 Internet paths, nearly the same routers and links found.
   Assumes balancers split evenly and paths don't cross-link; checks
