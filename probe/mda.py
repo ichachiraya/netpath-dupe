@@ -214,16 +214,19 @@ def mda_lite(
         if early and early[-1] in (EARLY_PROBE_CAP, EARLY_TIME_BUDGET):
             break
 
-        # 1b. Every router at ttl - 1 gets at least one of its flows
-        #     traced on, so a hop where paths join (fan-in) shows each
-        #     router's link, not only those of the reused flows.
-        if ttl > 1:
-            have = {res.replies.get((f, ttl - 1)) for (f, t) in res.replies if t == ttl}
+        # 1b. Every router at the last hop that answered gets at least one
+        #     of its flows traced on to this TTL, so a hop where paths join
+        #     (fan-in) shows each router's link, and a silent hop in
+        #     between is crossed by real flows instead of leaving the
+        #     path cut in two.
+        anchor = max((t for t in range(1, ttl) if res.vertices.get(t, set()) - {dst_ip}), default=None)
+        if anchor is not None:
+            have = {res.replies.get((f, anchor)) for (f, t) in res.replies if t == ttl}
             onward = []
-            for u in res.vertices.get(ttl - 1, set()) - {dst_ip} - have:
-                f = next((f for f, ip in at(ttl - 1).items() if ip == u), None)
+            for u in res.vertices[anchor] - {dst_ip} - have:
+                f = next((f for f, ip in at(anchor).items() if ip == u), None)
                 if f is not None:
-                    onward.append((f, ttl))
+                    onward += [(f, t) for t in range(anchor + 1, ttl + 1)]
             if not send(onward):
                 break
 

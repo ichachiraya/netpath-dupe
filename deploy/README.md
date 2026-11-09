@@ -7,6 +7,7 @@ probe host.
 | --- | --- |
 | `install.sh` | (run from the checkout) |
 | `pathprobe-scheduler.service` | `/etc/systemd/system/pathprobe-scheduler.service` |
+| `pathprobe-discovery.service` | `/etc/systemd/system/pathprobe-discovery.service` (full discovery worker, optional) |
 | `pathprobe.env.example` | `/etc/pathprobe/pathprobe.env` (only if missing) and `/etc/pathprobe/pathprobe.env.example` |
 
 ## Requirements
@@ -115,6 +116,24 @@ unprivileged `pathprobe` user with exactly one capability:
 
 A PostgreSQL `PATHPROBE_DB_URL` works too (install a driver into the
 venv, e.g. `sudo /opt/pathprobe/.venv/bin/pip install psycopg2-binary`).
+
+## Full discovery worker
+
+`pathprobe-discovery` runs full discoveries (MDA-Lite): the "Discover"
+button in the UI, targets added in Full discovery mode (right away),
+and every Full-mode target once a day. One at a time, as user
+`pathprobe` with CAP_NET_RAW only (same hardening as the scheduler),
+from source ports 20000-32767; while it probes an IP the scheduler
+leaves that IP alone. Without it, requests stay "queued" and the
+Targets page says so.
+
+    sudo systemctl enable --now pathprobe-discovery
+    journalctl -u pathprobe-discovery -f
+
+Optional flags in `PATHPROBE_DISCOVERY_ARGS` (`--budget`, `--max-probes`,
+`--max-probes-per-hop`, `--every`). `PATHPROBE_PINNED_PORTS=1` makes the
+scheduler reuse each Full-mode target's port map; leave it off until
+pinned ports passed the hotspot test (docs/multipath-design.md).
 
 ## Uninstall
 

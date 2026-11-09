@@ -85,8 +85,36 @@ targets = Table(
     Column("flows", Integer, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    # Full discovery's port map (docs/multipath-design.md, phase 4c):
+    # JSON list of {"sport", "isn", "base_id", "path"} that together
+    # cover every discovered link; the run it came from (kept by
+    # retention) and when.
+    Column("port_map", Text, nullable=True),
+    Column("port_map_run_id", Integer, nullable=True),
+    Column("port_map_at", DateTime(timezone=True), nullable=True),
     UniqueConstraint("host", "port", name="uq_targets_host_port"),
 )
+
+# Full discovery requests: written by the UI ("Run full discovery"), by
+# adding a Full-mode target and by the daily schedule; claimed and run
+# by pathprobe-discovery. status: queued -> running -> done | failed.
+discovery_requests = Table(
+    "discovery_requests",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("host", Text, nullable=False),
+    Column("port", Integer, nullable=False),
+    Column("target_id", Integer, nullable=True),
+    Column("status", Text, nullable=False),
+    Column("requested_at", DateTime(timezone=True), nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=True),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+    # The IP being probed while running: the scheduler leaves it alone.
+    Column("dst_ip", Text, nullable=True),
+    Column("run_id", Integer, nullable=True),
+    Column("message", Text, nullable=True),
+)
+Index("ix_discovery_requests_status", discovery_requests.c.status)
 
 Index("ix_runs_dst_port_started_at", runs.c.dst, runs.c.port, runs.c.started_at)
 Index("ix_hops_run_id", hops.c.run_id)

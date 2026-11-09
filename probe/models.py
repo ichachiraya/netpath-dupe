@@ -33,6 +33,8 @@ STATUS_POSSIBLY_BLOCKED = "possibly_blocked"
 # field existed are all random.
 FLOW_KIND_RANDOM = "random"
 FLOW_KIND_PINNED = "pinned"
+# A flow of a full discovery: its port was chosen to explore paths.
+FLOW_KIND_DISCOVERY = "discovery"
 
 
 @dataclass
@@ -155,6 +157,13 @@ class TraceResult:
     # True if the scheduler ran it with fewer flows because the target
     # looked blocked (docs/multipath-design.md, decision 6).
     backed_off: bool = False
+    # Full discovery only (mode "full"): {"complete", "stopped_early",
+    # "flagged_ttls", "probes_sent", "flows_used", "ports"} where ports =
+    # the source ports covering every discovered link.
+    discovery: Optional[dict] = None
+    # Normal runs on pinned ports only: flows whose path no longer
+    # matches the port map ("port map out of date").
+    port_map_stale: List[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

@@ -362,8 +362,18 @@ function renderSummary() {
   if (run.probe_status === 'local_network_down') {
     facts.push(`<span>local network down: <b>${esc(run.probe_status_reason || 'unknown reason')}</b></span>`);
   } else {
-    const mode = run.mode === 'quick' ? 'Quick' : 'Fixed flows';
-    facts.push(`<span>${mode} · <b>${run.flows}</b> flows · <b>${run.probes_per_hop ?? '?'}</b> probes per hop${run.duration_s != null ? ` · took <b>${Math.round(run.duration_s)}</b> s` : ''}</span>`);
+    const mode = { quick: 'Quick', full: 'Full discovery', pinned: 'Pinned ports' }[run.mode] || 'Fixed flows';
+    const took = run.duration_s == null ? '' : run.duration_s >= 120 ? ` · took <b>${Math.round(run.duration_s / 60)}</b> min` : ` · took <b>${Math.round(run.duration_s)}</b> s`;
+    const d = run.discovery;
+    if (d) {
+      facts.push(`<span>${mode} · <b>${d.probes_sent}</b> probes · <b>${d.flows_used}</b> flows${took}</span>`);
+      facts.push(d.complete ? '<span><b>complete</b>: 95% sure every path was found</span>'
+        : `<span title="There may be paths this discovery didn't find."><b>stopped early</b>: ${esc(d.stopped_early.map(r => r.replace(/_/g, ' ')).join(', '))} · there may be more paths</span>`);
+      if (d.ports && d.ports.length) facts.push(`<span title="Source ports ${esc(d.ports.join(', '))}">${d.ports.length} ports cover every link</span>`);
+    } else {
+      facts.push(`<span>${mode} · <b>${run.flows}</b> flows · <b>${run.probes_per_hop ?? '?'}</b> probes per hop${took}</span>`);
+    }
+    if (run.port_map_stale && run.port_map_stale.length) facts.push(`<span><b>port map out of date</b>: ${run.port_map_stale.length} pinned port(s) took another path · run a full discovery again</span>`);
     if (run.stop_text) {
       const early = run.stop_reason === 'time_budget' || run.stop_reason === 'flow_cap';
       facts.push(`<span title="${esc(early ? 'There may be paths these flows did not find.' : '')}">${early ? '<b>stopped early</b>: ' : 'stopped: '}${esc(run.stop_text)}</span>`);
@@ -556,7 +566,11 @@ function renderPath(animate) {
   }
   const notes = [];
   if (G.edges.some(e => e.silent)) notes.push('Seeds are hops that didn\'t answer: whether a seed is one router or several is unknown, so the split around it is a best guess.');
-  if (!state.graph.share_flows && state.graph.sports.length) notes.push('Pinned source ports only: how traffic splits across links isn\'t measured in this run.');
+  if (!state.graph.share_flows && state.graph.sports.length) {
+    notes.push(run.mode === 'full'
+      ? 'Full discovery: its flows were chosen to explore paths, not at random, so how traffic splits across links isn\'t measured here (the Quick runs show it).'
+      : 'Pinned source ports only: how traffic splits across links isn\'t measured in this run.');
+  }
   if (notes.length) body.insertAdjacentHTML('beforeend', `<p class="path-note">${notes.map(esc).join(' ')}</p>`);
 
   for (const n of G.nodes) {
@@ -749,7 +763,7 @@ function renderDetails() {
   const lost = n.sent - n.received;
   if (n.kind === 'src') {
     box.innerHTML = `<h3>This probe</h3><div class="sub">${esc(run.src || '')}</div>
-      <dl><dt>Sends</dt><dd>${run.flows} flows × ${run.probes_per_hop ?? '?'} probes per hop</dd><dt>Mode</dt><dd>${run.mode === 'quick' ? 'Quick (adaptive)' : 'Fixed'}${run.stop_text ? `, stopped: ${esc(run.stop_text)}` : ''}</dd></dl>`;
+      <dl><dt>Sends</dt><dd>${run.discovery ? `${run.discovery.probes_sent} probes, one per flow and TTL` : `${run.flows} flows × ${run.probes_per_hop ?? '?'} probes per hop`}</dd><dt>Mode</dt><dd>${{ quick: 'Quick (adaptive)', full: 'Full discovery (MDA-Lite)', pinned: 'Pinned ports' }[run.mode] || 'Fixed'}${run.stop_text ? `, stopped: ${esc(run.stop_text)}` : ''}</dd></dl>`;
   } else if (n.kind === 'seed') {
     const btn = isMerged(n) ? '<button type="button" class="btn" id="seed-toggle">Expand</button>'
       : n.group ? '<button type="button" class="btn" id="seed-toggle">Collapse</button>' : '';

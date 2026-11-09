@@ -8,6 +8,7 @@ Endpoints:
     POST  /v1/targets               add a target            (needs --allow-edits)
     PATCH /v1/targets/{id}          change / turn on or off (needs --allow-edits)
     DELETE /v1/targets/{id}         delete a target and all its runs (needs --allow-edits)
+    POST  /v1/targets/{id}/discover queue a full discovery (needs --allow-edits)
     DELETE /v1/runs?host=&port=     delete the runs of a host that isn't a target (needs --allow-edits)
     GET   /v1/runs?host=&port=&limit=24   timeline entries, oldest first
     /v1/runs/{id}                   one run as ResultStore.get_run() returns it
@@ -98,6 +99,12 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
     def list_targets():
         out = views.targets(store.list_targets(), store.list_runs(limit=1000))
         for t in out:
+            # The port map itself stays server-side; the page needs its size.
+            pm = t.pop("port_map", None)
+            t["port_map_size"] = len(pm) if pm else 0
+            if t["managed"]:
+                last_req = store.list_discovery_requests(host=t["host"], port=t["port"], limit=1)
+                t["discovery"] = last_req[0] if last_req else None
             last = store.list_runs(dst_input=t["host"], port=t["port"], limit=1)
             t["last_run"] = None
             if last:
@@ -133,10 +140,23 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
         if enabled and _enabled_count() >= MAX_ENABLED_TARGETS:
             raise _field_error(422, "host", f"A probe runs at most {MAX_ENABLED_TARGETS} targets. Turn one off first.")
         try:
-            return store.add_target(host, port, name=name, interval_s=interval_s, enabled=enabled,
-                                    mode=mode, max_flows=max_flows, flows=flows)
+            target = store.add_target(host, port, name=name, interval_s=interval_s, enabled=enabled,
+                                      mode=mode, max_flows=max_flows, flows=flows)
         except DuplicateTargetError:
             raise _field_error(409, "host", _duplicate_message(store, host, port))
+        if mode == "full" and enabled:
+            # Full discovery at creation runs once right away (Quick runs
+            # meanwhile), then daily.
+            store.add_discovery_request(host, port, target_id=target["id"])
+        return target
+
+    @app.post("/v1/targets/{target_id}/discover", status_code=202)
+    def discover(target_id: int):
+        _require_edits()
+        t = next((t for t in store.list_targets() if t["id"] == target_id), None)
+        if t is None:
+            raise HTTPException(status_code=404, detail=f"no target {target_id}")
+        return store.add_discovery_request(t["host"], t["port"], target_id=t["id"])
 
     @app.patch("/v1/targets/{target_id}")
     def update_target(target_id: int, body: TargetIn):
@@ -168,7 +188,10 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
         elif fields["enabled"] and _enabled_count(exclude_id=target_id) >= MAX_ENABLED_TARGETS:
             raise _field_error(422, "enabled", f"A probe runs at most {MAX_ENABLED_TARGETS} targets. Turn one off first.")
         try:
-            return store.update_target(target_id, **fields)
+            updated = store.update_target(target_id, **fields)
+            if fields.get("mode") == "full" and updated["enabled"] and not updated.get("port_map"):
+                store.add_discovery_request(updated["host"], updated["port"], target_id=target_id)
+            return updated
         except KeyError:
             raise HTTPException(status_code=404, detail=f"no target {target_id}")
         except DuplicateTargetError:

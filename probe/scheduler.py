@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import json
 import logging
 import os
 import random
@@ -68,6 +69,7 @@ OVERLOAD_LOG_EVERY = 600.0
 KEEP_FULL_DAYS_ENV = "PATHPROBE_KEEP_FULL_DAYS"
 KEEP_DAYS_ENV = "PATHPROBE_KEEP_DAYS"
 MAX_PPS_ENV = "PATHPROBE_MAX_PPS_PER_DST"
+PINNED_ENV = "PATHPROBE_PINNED_PORTS"
 DEFAULT_KEEP_FULL_DAYS = 7
 DEFAULT_KEEP_DAYS = 90
 PRUNE_EVERY = 3600.0
@@ -85,6 +87,9 @@ class Target:
     max_flows: Optional[int] = None
     # Fixed mode's exact number of flows.
     flows: Optional[int] = None
+    # Full mode: the port map from its last discovery, as JSON text
+    # (a string keeps Target hashable).
+    port_map: Optional[str] = None
     # Set per run: the target looked blocked, run it with fewer flows.
     backed_off: bool = False
 
@@ -130,10 +135,17 @@ class SportPicker:
 Runner = Callable[[Target, int], TraceResult]
 
 
-def options_for(base: ProbeOptions, target: Target) -> ProbeOptions:
-    """Probe options for one run of target."""
+def options_for(base: ProbeOptions, target: Target, pinned_ok: bool = False) -> ProbeOptions:
+    """Probe options for one run of target. Full-mode targets run Quick
+    between discoveries, or their port map's pinned ports once pinned
+    ports are switched on (after the hotspot test, docs/multipath-design.md)."""
     opts = base
-    if target.mode == "quick":
+    if target.mode == "full" and pinned_ok and target.port_map and not target.backed_off:
+        pm = json.loads(target.port_map)
+        if pm:
+            return dataclasses.replace(base, adaptive=False, flows=len(pm), pinned=tuple(
+                (e["sport"], e["isn"], e["base_id"], tuple(e["path"])) for e in pm))
+    if target.mode in ("quick", "full"):
         opts = ProbeOptions.quick(base, target.max_flows)
     elif target.mode == "fixed" and target.flows:
         opts = dataclasses.replace(base, adaptive=False, flows=target.flows)
@@ -330,7 +342,7 @@ class ManagedScheduler(Scheduler):
             log.warning("%d targets enabled, running only the first %d", len(rows), MAX_ENABLED_TARGETS)
             rows = rows[:MAX_ENABLED_TARGETS]
         targets = [Target(r["host"], r["port"], r["interval_s"], r.get("mode") or "quick", r.get("max_flows"),
-                          r.get("flows"))
+                          r.get("flows"), json.dumps(r["port_map"]) if r.get("port_map") else None)
                    for r in rows]
         keys = {(t.host, t.port) for t in targets}
         if keys != self.loaded_keys:
@@ -357,6 +369,15 @@ class ManagedScheduler(Scheduler):
         except StorageError:
             return True
         return any(r["host"] == target.host and r["port"] == target.port for r in rows)
+
+    def busy_hosts(self) -> set:
+        """Hosts and IPs the discovery worker is probing right now: left
+        alone, so one destination never gets packets from both processes."""
+        try:
+            running = [r for r in self.store.list_discovery_requests(active_only=True) if r["status"] == "running"]
+        except (StorageError, AttributeError):
+            return set()
+        return {r["host"] for r in running} | {r["dst_ip"] for r in running if r.get("dst_ip")}
 
     def interval_of(self, target: Target) -> float:
         """Seconds between runs, doubled per blocked run (back-off)."""
@@ -414,6 +435,9 @@ class ManagedScheduler(Scheduler):
                 if once or self.wait(RELOAD_EVERY):
                     return
                 continue
+            busy = self.busy_hosts()
+            if busy:
+                targets = [t for t in targets if t.host not in busy]
             now = self.clock()
             if once:
                 targets = [t for t in targets if (t.host, t.port) not in done_once]
@@ -504,6 +528,10 @@ def parse_args(argv=None, environ: Mapping[str, str] = os.environ) -> argparse.N
         help=f"Database URL to store results in (default: ${DB_URL_ENV}, which keeps passwords off the command line)",
     )
     p.add_argument("--once", action="store_true", help="Run every target once, then exit")
+    p.add_argument("--pinned-ports", action="store_true",
+                   default=environ.get(PINNED_ENV, "").lower() in ("1", "yes", "true", "on"),
+                   help=f"Full-mode targets: normal runs reuse their discovery's port map (default: ${PINNED_ENV}; "
+                        "only after the hotspot test, docs/multipath-design.md)")
     p.add_argument("--keep-full-days", type=int, default=None,
                    help=f"Keep every run this many days (default: ${KEEP_FULL_DAYS_ENV} or {DEFAULT_KEEP_FULL_DAYS})")
     p.add_argument("--keep-days", type=int, default=None,
@@ -577,7 +605,7 @@ def main(argv=None, environ: Mapping[str, str] = os.environ) -> None:
     options = ProbeOptions.from_args(args)
 
     def runner(target: Target, sport_base: int) -> TraceResult:
-        return run_once(target.host, target.port, options_for(options, target), sport_base=sport_base)
+        return run_once(target.host, target.port, options_for(options, target, args.pinned_ports), sport_base=sport_base)
 
     retention = Retention(args.keep_full_days, args.keep_days)
 

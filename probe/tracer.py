@@ -483,6 +483,8 @@ def run_flow(
     delay: float,
     rng: random.Random = None,
     limiter: Optional[DstRateLimiter] = None,
+    isn: Optional[int] = None,
+    base_id: Optional[int] = None,
 ) -> FlowResult:
     """Trace one flow: constant (sport, dport, dst_ip), TTL 1..max_ttl.
 
@@ -496,9 +498,10 @@ def run_flow(
     """
     rng = rng or random.Random()
     # One ISN for the whole flow, so every probe looks like a retransmit
-    # of the same SYN to stateful firewalls (see packets.py).
-    isn = new_isn(rng)
-    base_id = new_base_ip_id(rng)
+    # of the same SYN to stateful firewalls (see packets.py). A pinned
+    # port passes its own, the same on every run.
+    isn = new_isn(rng) if isn is None else isn
+    base_id = new_base_ip_id(rng) if base_id is None else base_id
     pacer = _SendPacer(delay)
 
     hops: List[HopStats] = []

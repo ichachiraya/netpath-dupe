@@ -95,6 +95,9 @@ def run_meta(run: Dict[str, Any]) -> Dict[str, Any]:
         "stop_text": STOP_TEXT.get(result.get("stop_reason") or ""),
         "duration_s": result.get("duration_s"),
         "backed_off": bool(result.get("backed_off")),
+        # Full discovery: complete / stopped_early / probes / ports.
+        "discovery": result.get("discovery"),
+        "port_map_stale": result.get("port_map_stale") or [],
     }
 
 
@@ -142,6 +145,15 @@ def _flow_keys(flow: Dict[str, Any]) -> List[Tuple[str, Optional[str], Dict[str,
       the per-flow seed the page shows when the seed is expanded.
     """
     hops = flow.get("hops", [])
+    # A full discovery flow can start mid-path; silent hops before its
+    # first answer say nothing (no link into them), so leave them out.
+    while hops and hops[0]["ttl"] != 1 and not hops[0].get("responder_ip"):
+        hops = hops[1:]
+    # Likewise where a discovery flow's probing stopped at a silent hop:
+    # that's where the algorithm stopped asking, not where the path ends.
+    if flow.get("kind") == "discovery":
+        while hops and not hops[-1].get("responder_ip"):
+            hops = hops[:-1]
     last = len(hops) - 1
     base: List[Optional[str]] = []
     for i, hop in enumerate(hops):
@@ -160,13 +172,16 @@ def _flow_keys(flow: Dict[str, Any]) -> List[Tuple[str, Optional[str], Dict[str,
             upcoming = base[i]
     out = []
     prev = SOURCE_NODE_ID
+    last_ttl = 0
     for i, hop in enumerate(hops):
+        if hop["ttl"] != last_ttl + 1:
+            prev = "?"  # a full discovery flow can start mid-path: no link into it
         if base[i] is not None:
             key, member = base[i], None
         else:
             key, member = f"*{hop['ttl']}|{prev}|{nxt[i]}", f"*ttl{hop['ttl']}f{flow['sport']}"
-        out.append((key, member, hop))
-        prev = key
+        out.append((key, member, hop, prev))
+        prev, last_ttl = key, hop["ttl"]
     return out
 
 
@@ -193,9 +208,10 @@ def run_graph(run: Dict[str, Any], sport: Optional[int] = None) -> Dict[str, Any
     ip_ttls: Dict[str, Set[int]] = {}
     for flow in all_flows:
         s = flow["sport"]
-        nodes[SOURCE_NODE_ID]["flows"].append(s)
-        prev = SOURCE_NODE_ID
-        for key, member, hop in _flow_keys(flow):
+        keys = _flow_keys(flow)
+        if keys and keys[0][3] == SOURCE_NODE_ID:
+            nodes[SOURCE_NODE_ID]["flows"].append(s)
+        for key, member, hop, prev in keys:
             if key not in nodes:
                 ip = hop.get("responder_ip")
                 kind = "dest" if key == "dest" else "seed" if member else "hop"
@@ -209,10 +225,10 @@ def run_graph(run: Dict[str, Any], sport: Optional[int] = None) -> Dict[str, Any
                                         "rate_limited": bool(hop.get("likely_rate_limited"))})
             if hop.get("responder_ip") and key != "dest":
                 ip_ttls.setdefault(hop["responder_ip"], set()).add(hop["ttl"])
-            edges.setdefault((prev, key), [])
-            if s not in edges[(prev, key)]:
-                edges[(prev, key)].append(s)
-            prev = key
+            if prev != "?":
+                edges.setdefault((prev, key), [])
+                if s not in edges[(prev, key)]:
+                    edges[(prev, key)].append(s)
 
     at_node = {k: set(n["flows"]) & counted for k, n in nodes.items()}
     keep = None if sport is None else {sport}
@@ -323,7 +339,13 @@ def timeline(runs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         history.append(keys)
         entry["flows_reached"] = sum(1 for f in flows if f.get("reached_destination"))
         entry["dest_ttl"] = _dest_ttl(run)
-        if not entry["reached"]:
+        if entry["mode"] == "full" and entry["reached"]:
+            # Most discovery flows stop short of the destination on
+            # purpose, so "reached by x of y flows" doesn't apply.
+            complete = (entry.get("discovery") or {}).get("complete")
+            entry["status"] = OK if complete else WARN
+            entry["label"] = "Full discovery · complete" if complete else "Full discovery · stopped early"
+        elif not entry["reached"]:
             entry["status"] = LOSS
             entry["label"] = {
                 STATUS_NO_REPLY_FROM_FIRST_HOPS: "No reply from first hops",
@@ -339,6 +361,9 @@ def timeline(runs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             entry["status"], entry["label"] = WARN, "Reached · some loss"
         else:
             entry["status"], entry["label"] = OK, "Reached"
+        if entry["port_map_stale"] and entry["status"] == OK:
+            # Pinned ports no longer take their mapped paths.
+            entry["status"], entry["label"] = WARN, "Reached · port map out of date"
         if entry["dest_ttl"] is not None:
             prev_dest_ttl = entry["dest_ttl"]
         out.append(entry)

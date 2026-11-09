@@ -69,8 +69,8 @@ def test_modes_and_flow_cap():
 
     assert MAX_FLOWS == MAX_SAFE_FLOWS
     assert normalize_mode(None) == normalize_mode(" Quick ") == "quick"
-    assert normalize_mode("fixed") == "fixed"
-    for mode, fragment in (("full", "isn't available yet"), ("turbo", "Unknown mode")):
+    assert normalize_mode("fixed") == "fixed" and normalize_mode("full") == "full"
+    for mode, fragment in (("turbo", "Unknown mode"),):
         with pytest.raises(TargetError) as e:
             normalize_mode(mode)
         assert e.value.field == "mode" and fragment in str(e.value)

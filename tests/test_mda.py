@@ -195,3 +195,12 @@ def test_confidence_over_many_random_topologies():
         assert res.complete
         misses += not net.true_edges() <= res.edges
     assert misses <= 4  # <= 2%; measured 1 in 500
+
+
+def test_a_silent_hop_is_crossed_so_the_path_stays_connected():
+    net = google_like(4, silent={"203.159.68.148"})  # all of TTL 4 is silent
+    res = mda.mda_lite(net, D)
+    assert res.complete and res.vertices[4] == set()
+    for u in res.vertices[3]:
+        assert any(res.replies.get((f, 3)) == u and (f, 4) in res.replies and res.replies.get((f, 5))
+                   for (f, t) in res.replies if t == 3), u

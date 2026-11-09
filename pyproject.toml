@@ -24,6 +24,7 @@ server = [
 [project.scripts]
 pathprobe = "probe.__main__:main"
 pathprobe-scheduler = "probe.scheduler:main"
+pathprobe-discovery = "probe.discovery_worker:main"
 pathprobe-server = "server.app:main"
 
 [tool.setuptools.packages.find]

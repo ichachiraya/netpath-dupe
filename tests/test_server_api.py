@@ -205,13 +205,13 @@ def test_deletes_need_edits_and_json(client, editor, store):
 def test_target_mode_and_flow_cap(editor):
     t = editor.post("/v1/targets", json={"host": "9.9.9.9", "max_flows": "8"}).json()
     assert (t["mode"], t["max_flows"]) == ("quick", 8)
-    r = editor.post("/v1/targets", json={"host": "9.9.9.8", "mode": "full"})
+    r = editor.post("/v1/targets", json={"host": "9.9.9.8", "mode": "turbo"})
     assert r.status_code == 422 and r.json()["detail"]["field"] == "mode"
     r = editor.patch(f"/v1/targets/{t['id']}", json={"max_flows": 40})
     assert r.status_code == 422 and r.json()["detail"]["field"] == "max_flows"
     assert editor.patch(f"/v1/targets/{t['id']}", json={"max_flows": None}).json()["max_flows"] is None
     body = editor.get("/v1/targets").json()
-    assert body["modes"] == ["quick", "fixed"] and body["default_max_flows"] == 16 and body["quick_budget_s"] == 60.0
+    assert body["modes"] == ["quick", "fixed", "full"] and body["default_max_flows"] == 16 and body["quick_budget_s"] == 60.0
 
 
 def test_page_is_never_cached_blindly(client):
@@ -241,3 +241,23 @@ def test_fixed_flows_target(editor):
     assert editor.patch(f"/v1/targets/{q['id']}", json={"mode": "fixed", "flows": 4}).json()["flows"] == 4
     assert editor.patch(f"/v1/targets/{t['id']}", json={"flows": 40}).status_code == 422
     assert editor.patch(f"/v1/targets/{t['id']}", json={"mode": "quick"}).json()["mode"] == "quick"
+
+
+def test_full_discovery_requests_from_the_api(editor, store):
+    t = editor.post("/v1/targets", json={"host": "9.9.9.9", "mode": "full"}).json()
+    reqs = store.list_discovery_requests()
+    assert [(r["host"], r["status"], r["target_id"]) for r in reqs] == [("9.9.9.9", "queued", t["id"])]
+    listed = next(x for x in editor.get("/v1/targets").json()["targets"] if x["id"] == t["id"])
+    assert listed["discovery"]["status"] == "queued" and listed["port_map_size"] == 0 and "port_map" not in listed
+    # The button: same open request, not a second one.
+    r = editor.post(f"/v1/targets/{t['id']}/discover", json={})
+    assert r.status_code == 202 and r.json()["id"] == reqs[0]["id"]
+    assert editor.post("/v1/targets/999/discover", json={}).status_code == 404
+    q = editor.post("/v1/targets", json={"host": "9.9.9.8"}).json()
+    editor.patch(f"/v1/targets/{q['id']}", json={"mode": "full"})
+    assert len(store.list_discovery_requests(active_only=True)) == 2
+
+
+def test_discover_needs_edits(client, store):
+    t = store.add_target("9.9.9.9", 443, mode="full")
+    assert client.post(f"/v1/targets/{t['id']}/discover", json={}).status_code == 403

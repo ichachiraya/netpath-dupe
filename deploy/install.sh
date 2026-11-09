@@ -11,6 +11,7 @@ PREFIX=/opt/pathprobe
 CONF_DIR=/etc/pathprobe
 UNIT=pathprobe-scheduler.service
 SERVER_UNIT=pathprobe-server.service
+DISCOVERY_UNIT=pathprobe-discovery.service
 USER_NAME=pathprobe
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -96,6 +97,7 @@ fi
 echo "==> unit /etc/systemd/system/$UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$UNIT" "/etc/systemd/system/$UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$SERVER_UNIT" "/etc/systemd/system/$SERVER_UNIT"
+install -m 644 -o root -g root "$REPO_DIR/deploy/$DISCOVERY_UNIT" "/etc/systemd/system/$DISCOVERY_UNIT"
 systemctl daemon-reload
 
 # An env file from before the web UI lacks its settings (this script
@@ -119,7 +121,14 @@ Web UI (optional; read PATHPROBE_SERVER_* in the env file first):
   sudo systemctl enable --now pathprobe-server
   journalctl -u pathprobe-server -f
 
+Full discovery (optional; runs "Discover" from the UI and Full-mode
+targets daily):
+
+  sudo systemctl enable --now pathprobe-discovery
+  journalctl -u pathprobe-discovery -f
+
 After upgrading (re-running this script) on a running service:
 
   sudo systemctl restart pathprobe-scheduler pathprobe-server
+  sudo systemctl restart pathprobe-discovery   # if enabled
 EOF

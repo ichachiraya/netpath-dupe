@@ -306,3 +306,4 @@ input[aria-invalid="true"] { border-color: var(--loss); background: var(--loss-t
 .tag.soon { background: var(--off-tint); color: var(--off-text); }
 
 .view { display: grid; gap: 16px; }
+.disc-failed { color: var(--loss-text); } .disc-running, .disc-queued { color: var(--warn-text); }

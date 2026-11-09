@@ -10,11 +10,15 @@ flow looks like one TCP stack's SYN and its retransmits).
 
 from __future__ import annotations
 
+import datetime
 import random
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Tuple
 
 from probe import tracer
+from probe.mda import DiscoveryResult, covering_flows
+from probe.models import FLOW_KIND_DISCOVERY, FlowResult, HopStats, TraceResult
+from probe.multipath import build_graph
 from probe.packets import MAX_PROBE_IDX, new_base_ip_id, new_isn
 
 DISCOVERY_SPORT_RANGE = (20000, 32767)
@@ -81,3 +85,45 @@ class BatchProber:
                 out.setdefault(p, None)
             remaining = later
         return out
+
+
+def to_trace_result(dst: str, dst_ip: str, src_ip: str, port: int, res: DiscoveryResult,
+                    prober: BatchProber, max_ttl: int, started: datetime.datetime) -> TraceResult:
+    """A discovery as a stored run (mode "full"): one flow per probed
+    port with its probed TTLs (kind "discovery", so it never counts for
+    transit likelihood), plus the summary in TraceResult.discovery."""
+    flows = []
+    for f in sorted({f for (f, _t) in res.replies}):
+        bf = prober.flow(f)
+        hops = []
+        for t in sorted(t for (g, t) in res.replies if g == f):
+            ip = res.replies[(f, t)]
+            sent = max(1, prober.attempts.get((f, t), 1))
+            rtt = prober.rtts.get((f, t))
+            hops.append(HopStats(ttl=t, probes_sent=sent, probes_received=1 if ip else 0, responder_ip=ip,
+                                 distinct_responders=[ip] if ip else [], rtt_min_ms=rtt, rtt_avg_ms=rtt,
+                                 rtt_max_ms=rtt, loss_pct=round(100.0 * (sent - (1 if ip else 0)) / sent, 1)))
+        last = hops[-1] if hops else None
+        reached = bool(last and last.responder_ip == dst_ip)
+        flows.append(FlowResult(
+            sport=bf.sport, dport=port, dst_ip=dst_ip, isn=bf.isn, base_ip_id=bf.base_id, hops=hops,
+            reached_destination=reached, kind=FLOW_KIND_DISCOVERY,
+            dest_reply_type=prober.types.get((f, last.ttl)) if reached else None,
+        ))
+    return TraceResult(
+        timestamp=started.isoformat(), src=src_ip, dst=dst_ip, dst_input=dst, port=port, flows=flows,
+        graph=build_graph(flows), probes_per_hop=None, max_ttl=max_ttl, mode="full",
+        stop_reason="complete" if res.complete else "stopped_early", duration_s=res.duration_s,
+        discovery={
+            "complete": res.complete, "stopped_early": list(res.stopped_early),
+            "flagged_ttls": dict(res.flagged_ttls), "probes_sent": res.probes_sent,
+            "flows_used": res.flows_used, "ports": sorted(prober.flow(f).sport for f in covering_flows(res)),
+        },
+    )
+
+
+def port_map(res: DiscoveryResult, prober: BatchProber):
+    """The covering flows as a port map: what pinned normal runs reuse
+    (same port, ISN and base IP ID) and the path each should take."""
+    return [{"sport": prober.flow(f).sport, "isn": prober.flow(f).isn, "base_id": prober.flow(f).base_id,
+             "path": res.flow_path(f)} for f in covering_flows(res)]

@@ -11,7 +11,7 @@ const TargetsPage = (() => {
     const lr = t.last_run;
     if (lr && lr.duration_s != null) return lr.duration_s;
     const down = lr && lr.status === 'loss';
-    if ((t.mode || 'quick') === 'quick') return down ? 65 : 27;
+    if ((t.mode || 'quick') !== 'fixed') return down ? 65 : 27;  // Full runs Quick between discoveries
     const n = t.flows || 3;  // fixed: ~2.5 s per flow if it answers, ~33 s if not
     return n * (down ? 33 : 2.5);
   }
@@ -50,7 +50,7 @@ const TargetsPage = (() => {
     const s = t.interval_s || defInt();
     const txt = s < 3600 ? `${Math.round(s / 60)} min` : `${+(s / 3600).toFixed(1)} h`;
     const mode = t.mode || 'quick';
-    const how = !t.managed ? '' : `<span class="t-sub">${mode === 'quick' ? `Quick · up to ${capOf(t)} flows` : mode === 'fixed' ? `Fixed · ${t.flows} flows` : esc(mode)}</span>`;
+    const how = !t.managed ? '' : `<span class="t-sub">${mode === 'quick' ? `Quick · up to ${capOf(t)} flows` : mode === 'fixed' ? `Fixed · ${t.flows} flows` : 'Full discovery · daily'}</span>`;
     return (t.interval_s ? txt : `${txt} <span class="t-sub" style="display:inline">default</span>`) + how;
   }
 
@@ -76,6 +76,21 @@ const TargetsPage = (() => {
         : `<p class="load-note">From each target's last run time (Quick runs take about 30 s when the destination answers, up to about a minute when not). Over 100% means runs start late.</p>`}`;
   }
 
+  const discoveryActive = t => t.discovery && ['queued', 'running'].includes(t.discovery.status);
+  // One line about the target's latest full discovery, if it had one.
+  function discoveryLine(t) {
+    const d = t.discovery;
+    if (!d) return '';
+    let txt;
+    if (d.status === 'queued') {
+      const waiting = (Date.now() - new Date(d.requested_at)) / 1000 > 120;
+      txt = waiting ? 'Full discovery queued · waiting for pathprobe-discovery (is it running?)' : 'Full discovery queued';
+    } else if (d.status === 'running') txt = `Full discovery running · started ${ago(d.started_at)}`;
+    else if (d.status === 'done') txt = `Full discovery ${ago(d.finished_at)} · ${esc(d.message || 'done')}${t.port_map_size ? ` · ${t.port_map_size} ports cover every path` : ''}`;
+    else txt = `Full discovery failed: ${esc(d.message || 'unknown error')}`;
+    return `<span class="t-sub disc-${d.status}">${txt}</span>`;
+  }
+
   function cellBud(td, t) {
     const svg = el('svg', { viewBox: '0 0 16 26', class: 'mini-bud', 'aria-hidden': 'true' }, td);
     const sd = (t.id || 0) + t.port;
@@ -97,9 +112,10 @@ const TargetsPage = (() => {
     if (!t.enabled) last = `<span class="st off">turned off${lr ? ` · last run ${ago(lr.started_at)}` : ''}</span>`;
     else if (!lr) last = `<span class="st new">Nothing planted yet · ${schedulerQuiet() ? 'waiting for the scheduler' : 'first run starting now'}</span>`;
     else last = `<span class="st ${lr.status}">${esc(lr.label)}</span> · ${ago(lr.started_at)}${lr.dst && lr.dst !== t.host ? `<span class="t-sub">reached ${esc(lr.dst)}</span>` : ''}${lr.backed_off ? '<span class="t-sub">backed off: 2 flows, longer interval</span>' : ''}`;
+    last += discoveryLine(t);
     tr.innerHTML = `<td></td><td>${name}</td><td>${every(t)}</td><td>${last}</td>
       <td><button type="button" class="switch" role="switch" aria-checked="${t.enabled}" aria-label="Run ${esc(t.name || t.host)}" ${ro ? 'disabled' : ''}></button></td>
-      <td><button type="button" class="linkbtn edit" ${ro ? 'disabled' : ''}>Edit</button> <button type="button" class="linkbtn runs" ${lr || t.enabled ? '' : 'disabled'}>Runs</button> <button type="button" class="linkbtn danger del" ${ro ? 'disabled' : ''}>Delete</button></td>`;
+      <td><button type="button" class="linkbtn edit" ${ro ? 'disabled' : ''}>Edit</button> <button type="button" class="linkbtn runs" ${lr || t.enabled ? '' : 'disabled'}>Runs</button> <button type="button" class="linkbtn disc" ${ro || !t.enabled || discoveryActive(t) ? 'disabled' : ''} title="Run a full discovery (MDA-Lite) of this target now">Discover</button> <button type="button" class="linkbtn danger del" ${ro ? 'disabled' : ''}>Delete</button></td>`;
     cellBud(tr.children[0], t);
     if (confirming === `t${t.id}`) {
       confirmBox(tr.children[5], `Delete ${esc(t.name || t.host)} and all its runs? ${t.enabled ? 'To keep its history, turn it off instead. ' : ''}This can't be undone.`, async () => {
@@ -110,6 +126,14 @@ const TargetsPage = (() => {
       return tr;
     }
     tr.querySelector('.del').addEventListener('click', () => { confirming = `t${t.id}`; $('t-msg').textContent = ''; render(); });
+    tr.querySelector('.disc').addEventListener('click', async e => {
+      e.currentTarget.disabled = true;
+      try {
+        await send('POST', `/v1/targets/${t.id}/discover`, {});
+        $('t-msg').textContent = `Full discovery of ${t.name || t.host}:${t.port} queued. It takes a few minutes; the result shows up as a run.`;
+      } catch (err) { $('t-msg').textContent = `Couldn't queue a discovery: ${err.message}`; }
+      await reload();
+    });
     tr.querySelector('.switch').addEventListener('click', async e => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -272,7 +296,7 @@ const TargetsPage = (() => {
         const saved = await send('POST', '/v1/targets', body);
         justAdded = saved.id;
         stopEdit();
-        const how = saved.mode === 'fixed' ? `${saved.flows} flows` : `Quick, up to ${capOf(saved)} flows`;
+        const how = saved.mode === 'fixed' ? `${saved.flows} flows` : saved.mode === 'full' ? 'Quick now, full discovery queued' : `Quick, up to ${capOf(saved)} flows`;
         $('f-ok').textContent = `Added ${saved.host}:${saved.port}. It runs right away (${how}), then every ${Math.round((saved.interval_s || defInt()) / 60)} min.`;
       }
       await reload();
@@ -291,7 +315,7 @@ const TargetsPage = (() => {
     // A target waiting for its first run: check again in 5 s, so its
     // result shows up as soon as it exists rather than a minute later.
     clearTimeout(quick);
-    if (managed().some(t => t.enabled && !t.last_run) && location.hash === '#targets') {
+    if (managed().some(t => (t.enabled && !t.last_run) || discoveryActive(t)) && location.hash === '#targets') {
       quick = setTimeout(() => TargetsPage.refresh(), 5000);
     }
   }

@@ -349,3 +349,41 @@ def test_targets_store_mode_fields(store):
     assert (t["mode"], t["max_flows"], t["flows"]) == ("quick", None, None)
     t = store.update_target(t["id"], max_flows=8)
     assert t["max_flows"] == 8
+
+
+def test_discovery_requests_queue_claim_finish(store):
+    a = store.add_discovery_request("example.test", 443, target_id=7)
+    assert (a["status"], a["target_id"], a["started_at"]) == ("queued", 7, None)
+    assert store.add_discovery_request("example.test", 443)["id"] == a["id"]  # one open request per host:port
+    b = store.add_discovery_request("other.test", 80)
+    got = store.claim_discovery_request()
+    assert got["id"] == a["id"] and got["status"] == "running" and got["started_at"]
+    assert store.claim_discovery_request()["id"] == b["id"]
+    assert store.claim_discovery_request() is None
+    done = store.update_discovery_request(a["id"], status="done", run_id=42, dst_ip="192.0.2.10")
+    assert (done["status"], done["run_id"], done["dst_ip"]) == ("done", 42, "192.0.2.10") and done["finished_at"]
+    assert [r["id"] for r in store.list_discovery_requests(active_only=True)] == [b["id"]]
+    assert [r["id"] for r in store.list_discovery_requests(host="example.test", port=443)] == [a["id"]]
+    assert store.add_discovery_request("example.test", 443)["id"] != a["id"]  # done: a new one can queue
+    with pytest.raises(KeyError):
+        store.update_discovery_request(999, status="failed")
+    with pytest.raises(ValueError):
+        store.update_discovery_request(a["id"], host="x")
+
+
+def test_port_map_and_retention_keeps_its_run(store):
+    t = store.add_target("example.test", 443)
+    old = _result(ts="2026-01-01T10:00:00+00:00")
+    old_id = store.save_result(old)
+    other = store.save_result(_result(ts="2026-01-01T11:00:00+00:00"))
+    pm = [{"sport": 20001, "isn": 5, "base_id": 7, "path": ["10.0.0.1", None, "192.0.2.10"]}]
+    t = store.set_port_map(t["id"], pm, old_id)
+    assert t["port_map"] == pm and t["port_map_run_id"] == old_id and t["port_map_at"]
+    utc = datetime.datetime(2026, 11, 9, tzinfo=datetime.timezone.utc)
+    out = store.prune_runs(utc - datetime.timedelta(days=7), utc - datetime.timedelta(days=90))
+    assert out["deleted"] == 1
+    store.get_run(old_id)  # still there: a port map comes from it
+    with pytest.raises(KeyError):
+        store.get_run(other)
+    with pytest.raises(KeyError):
+        store.set_port_map(999, pm, old_id)

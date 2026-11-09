@@ -43,6 +43,7 @@ pathprobe-server --db sqlite:///data/pathprobe.db
 | `GET /v1/targets` | the targets table, then hosts that only have runs (`managed: false`), each with `last_run` (status/label/time); plus `editable`, `default_interval_s`, `max_enabled` |
 | `POST /v1/targets` | add `{host, port, name, interval_s, enabled, mode, max_flows, flows}` (mode `quick` default or `fixed`; Fixed needs `flows` 1-16, Quick's `max_flows` 4-16 or null); 201 + the target |
 | `PATCH /v1/targets/{id}` | change any of those fields (turning off = `{"enabled": false}`) |
+| `POST /v1/targets/{id}/discover` | queue a full discovery (202 + the request; the open one if already queued/running) |
 | `DELETE /v1/targets/{id}` | delete the target and all its runs; returns `{target, deleted_runs}` |
 | `DELETE /v1/runs?host=&port=` | delete the runs of a host that isn't a target (409 if it is); returns `{deleted_runs}` |
 | `GET /v1/runs?host=&port=&limit=24` | timeline entries, **oldest first**: run summary + `status` (`ok`/`warn`/`loss`/`off`), `label`, `new_hops`, `dest_ttl`, `flows_reached`. `host` = the target's host as asked; `dst=` (resolved IP) still works |

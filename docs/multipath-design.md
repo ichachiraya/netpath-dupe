@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a and 4b built. 4b's real-path test (`sudo .venv/bin/pathprobe 8.8.8.8 --full`) is pending before 4c. Each later phase
+Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a, 4b and 4c built. Still to do: the real-path test of 4b/4c, the hotspot test for pinned ports, the demo, and 4d. Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -164,7 +164,7 @@ from the last runs after a restart. Built in phase 2.
 | — | **Demo of phases 0-3.** | | demo |
 | 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | **built 2026-11-09** | approved |
 | 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | **built 2026-11-09**; real-path test by the user pending | approved |
-| 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | 4-5 days | approval |
+| 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | **built 2026-11-09** (pinned ports off until the hotspot test) | approved |
 | 4d | Full-MDA fallback where MDA-Lite's assumptions fail. | 2-3 days | approval |
 | later | ASN per hop (IP → ASN, offline file, as in `server/README.md` TODO) in graph and hover; before/after comparison of two runs. Use case: verifying BGP changes (local-pref, MED, prepend). | | approval |
 
@@ -277,6 +277,43 @@ results from the first minutes.
   local network check, rate limit), `pathprobe DST --full` prints
   routers per TTL, links, probes, time, "complete" or "stopped early",
   and the source ports that cover every link. Not saved yet (4c).
+
+## 4c as built
+
+- `discovery_requests` table + `targets.port_map / port_map_run_id /
+  port_map_at` (migration 0005). Requests: queued -> running -> done |
+  failed; one open request per host:port.
+- `pathprobe-discovery` (`probe/discovery_worker.py`,
+  `deploy/pathprobe-discovery.service`): claims requests one at a time,
+  queues a daily one for every enabled Full-mode target, marks requests
+  left "running" by a crashed worker as failed, saves the discovery as
+  a run (mode "full", flows of kind "discovery", summary in
+  `TraceResult.discovery`) and the covering flows as the target's port
+  map (port, ISN, base IP ID, expected path). Caps: 5000 probes, 400 per
+  hop, 20 min (flags).
+- MDA-Lite fix found while drawing it: after a silent hop, one flow of
+  each router before the gap is traced through it to the next hop that
+  answers, so the path isn't cut in two.
+- Scheduler: skips targets whose host or IP the worker is probing;
+  Full-mode targets run Quick between discoveries; with
+  `--pinned-ports` / `PATHPROBE_PINNED_PORTS=1` they run their port
+  map's flows instead (same port, ISN, base IP ID each run; mode
+  "pinned"), and a flow whose path differs from its map is listed in
+  `port_map_stale` -> "port map out of date" in the UI. Off by default
+  until the hotspot test.
+- Retention never deletes a run a port map comes from.
+- API: adding a Full-mode target (or switching to it without a map)
+  queues a discovery; `POST /v1/targets/{id}/discover` (the "Discover"
+  button); `GET /v1/targets` gives each target its latest request and
+  port map size.
+- UI: Full discovery selectable in the form; Targets rows show
+  "Full discovery queued / running / 3 h ago · complete · 4 ports cover
+  every path / failed: ...", and "waiting for pathprobe-discovery (is it
+  running?)" if a request sits queued over 2 min; Runs show discovery
+  runs as "Full discovery · complete / stopped early", probes, flows,
+  time and covering ports. Their shares aren't measured (flows chosen
+  on purpose); discovery flows' silent hops before the first answer and
+  after the last aren't drawn (that's where probing started/stopped).
 
 ## Risks
 

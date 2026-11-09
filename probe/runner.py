@@ -67,6 +67,10 @@ class ProbeOptions:
     max_flows: int = 16
     budget_s: float = 60.0
     max_pps: float = DEFAULT_MAX_PPS
+    # Pinned ports from a full discovery's port map: tuple of
+    # (sport, isn, base_id, expected path as a tuple of IPs or None).
+    # When set, exactly these flows run (no adaptive, no random ports).
+    pinned: Optional[tuple] = None
 
     @property
     def ports_needed(self) -> int:
@@ -251,7 +255,10 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
     tracer.LIMITER.set_rate(options.max_pps)
     started = time.monotonic()
     stop_reason = None
-    if options.adaptive:
+    stale: list = []
+    if options.pinned:
+        flows, graph, stale = run_pinned(dst_ip, port, options)
+    elif options.adaptive:
         flows, graph, stop_reason = run_quick(
             dst_ip=dst_ip,
             dport=port,
@@ -282,7 +289,47 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
     result = _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason)
     result.stop_reason = stop_reason
     result.duration_s = round(time.monotonic() - started, 2)
+    result.port_map_stale = stale
     return result
+
+
+def path_changed(expected, hops) -> bool:
+    """A pinned flow no longer takes its mapped path: some TTL where both
+    the map and this run got an answer shows a different router, or the
+    destination answered at a different TTL. Silent hops on either side
+    don't count (they say nothing about the path)."""
+    got = {h.ttl: h.responder_ip for h in hops if h.responder_ip}
+    want = {t + 1: ip for t, ip in enumerate(expected) if ip}
+    if any(ip != want[t] for t, ip in got.items() if t in want):
+        return True
+    dst = expected[-1] if expected else None
+    want_dest = max((t for t, ip in want.items() if ip == dst), default=None) if dst else None
+    got_dest = min((t for t, ip in got.items() if ip == dst), default=None) if dst else None
+    return want_dest is not None and got_dest is not None and want_dest != got_dest
+
+
+def run_pinned(dst_ip: str, port: int, options: ProbeOptions, trace_flow=None):
+    """One flow per pinned port, each with the port's own ISN and base IP
+    ID. Returns (flows, graph, stale sports)."""
+    import time as _time
+
+    from probe.models import FLOW_KIND_PINNED
+    from probe.multipath import build_graph
+    from probe.tracer import run_flow
+
+    trace_flow = trace_flow or run_flow
+    flows, stale = [], []
+    for i, (sport, isn, base_id, expected) in enumerate(options.pinned):
+        if i:
+            _time.sleep(options.delay)
+        flow = trace_flow(dst_ip=dst_ip, dport=port, sport=sport, max_ttl=options.max_ttl,
+                          probes_per_hop=options.probes_per_hop, timeout=options.timeout, delay=options.delay,
+                          isn=isn, base_id=base_id)
+        flow.kind = FLOW_KIND_PINNED
+        flows.append(flow)
+        if path_changed(list(expected), flow.hops):
+            stale.append(sport)
+    return flows, build_graph(flows), stale
 
 
 @dataclass
@@ -297,7 +344,8 @@ class DiscoveryOptions:
     budget_s: float = 1200.0
 
 
-def run_discovery(dst: str, port: int, options: DiscoveryOptions, sport_start: Optional[int] = None):
+def run_discovery(dst: str, port: int, options: DiscoveryOptions, sport_start: Optional[int] = None,
+                  on_start=None):
     """Full discovery (MDA-Lite) of dst:port on the real network.
 
     Returns (dst_ip, src_ip, DiscoveryResult, BatchProber), or raises
@@ -321,6 +369,8 @@ def run_discovery(dst: str, port: int, options: DiscoveryOptions, sport_start: O
         src_ip = _local_src_ip(dst_ip, port)
     except OSError as exc:
         raise ProbeError(f"no route to {dst_ip}: {exc}") from exc
+    if on_start is not None:
+        on_start(dst_ip)  # e.g. tell the scheduler which IP is busy
     tracer.LIMITER.set_rate(options.max_pps)
     prober = BatchProber(dst_ip, port, timeout=options.timeout, delay=options.delay, sport_start=sport_start)
     result = mda_lite(prober, dst_ip, max_ttl=options.max_ttl, max_probes=options.max_probes,
@@ -330,7 +380,7 @@ def run_discovery(dst: str, port: int, options: DiscoveryOptions, sport_start: O
 
 def _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason) -> TraceResult:
     return TraceResult(
-        mode="quick" if options.adaptive else "fixed",
+        mode="pinned" if options.pinned else "quick" if options.adaptive else "fixed",
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         src=src_ip,
         dst=dst_ip,

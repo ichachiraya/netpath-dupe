@@ -104,6 +104,7 @@ class ResultStore(Protocol):
     def prune_runs(
         self, thin_before: datetime.datetime, delete_before: datetime.datetime,
         thin_from: Optional[datetime.datetime] = None, batch: int = 500,
+        keep_ids: Optional[set] = None,
     ) -> Dict[str, int]:
         """Run retention (docs/multipath-design.md, decision 3).
 
@@ -112,8 +113,39 @@ class ResultStore(Protocol):
         per host-as-asked + port, the first run of each UTC hour stays,
         and so does every notable run (probe_status != "ok" or not
         reached); the rest are deleted. Works in short transactions of
-        `batch` runs. Returns {"deleted": n, "thinned": m}.
+        `batch` runs. Returns {"deleted": n, "thinned": m}. Runs in keep_ids
+        and every target's port_map_run_id are never deleted.
         """
+        ...
+
+    # ---- full discovery (docs/multipath-design.md, phase 4c) ----
+    # A request dict: id, host, port, target_id, status ("queued",
+    # "running", "done", "failed"), requested_at, started_at,
+    # finished_at, dst_ip, run_id, message.
+
+    def set_port_map(self, target_id: int, port_map: List[Dict[str, Any]], run_id: int) -> Dict[str, Any]:
+        """Store a target's port map (list of {sport, isn, base_id, path})
+        and the discovery run it came from; KeyError if no such target."""
+        ...
+
+    def add_discovery_request(self, host: str, port: int, target_id: Optional[int] = None) -> Dict[str, Any]:
+        """Queue a discovery; returns the already queued/running one for
+        host:port if there is one."""
+        ...
+
+    def claim_discovery_request(self) -> Optional[Dict[str, Any]]:
+        """Take the oldest queued request (status -> running), or None."""
+        ...
+
+    def update_discovery_request(self, request_id: int, **fields: Any) -> Dict[str, Any]:
+        """Set status / dst_ip / run_id / message; done or failed also sets
+        finished_at. KeyError if no such request."""
+        ...
+
+    def list_discovery_requests(
+        self, host: Optional[str] = None, port: Optional[int] = None, active_only: bool = False, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Newest first."""
         ...
 
     def close(self) -> None:

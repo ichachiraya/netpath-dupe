@@ -155,6 +155,10 @@ Notes for working on pathprobe. See README.md for usage.
   (port, TTL) probes per batch, each port once; pure `match_batch`),
   `probe/discovery.py` `BatchProber` (ports 20000-32767, fixed ISN per
   flow), entry point `runner.run_discovery`, CLI `pathprobe DST --full`.
+  Worker `pathprobe-discovery` (`probe/discovery_worker.py`, own systemd
+  unit, same CAP_NET_RAW-only hardening) runs `discovery_requests` one
+  at a time; the scheduler skips the IP it's probing. Pinned ports
+  (`--pinned-ports`) stay off until the hotspot test.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.
