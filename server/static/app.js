@@ -9,6 +9,7 @@ const state = {
   runs: [], idx: null,        // timeline entries, oldest first
   graph: null,                // /graph of the selected run (all flows)
   sel: null,                  // selected node id; its flows are highlighted
+  expanded: new Set(),        // merged "no reply" seeds shown per flow
 };
 const $ = id => document.getElementById(id);
 const cur = () => state.runs[state.idx];
@@ -236,7 +237,7 @@ async function refresh() {
 }
 
 async function selectRun(i) {
-  state.idx = i; state.sel = null; state.graph = null;
+  state.idx = i; state.sel = null; state.graph = null; state.expanded = new Set();
   renderTimeline();
   renderMeta();
   const run = cur();
@@ -257,8 +258,61 @@ async function selectRun(i) {
 function focusFlows() {
   if (!state.graph || !state.sel) return null;
   if (state.sel === '__droop') return new Set(state.graph.sports);
-  const n = state.graph.nodes.find(m => m.id === state.sel);
+  const n = view().nodes.find(m => m.id === state.sel);
   return n && n.kind !== 'src' ? new Set(n.flows) : null;
+}
+
+// The graph as drawn: the API graph with merged "no reply" seeds that
+// are expanded replaced by one seed per flow (their members). Links
+// touching an expanded seed are split per flow.
+function view() {
+  const G = state.graph;
+  if (!G || !state.expanded.size) return G;
+  const memberOf = new Map();  // `${seedId}|${sport}` -> member node
+  const nodes = [];
+  for (const n of G.nodes) {
+    if (!(n.members && state.expanded.has(n.id))) { nodes.push(n); continue; }
+    for (const m of n.members) {
+      const node = { id: m.id, kind: 'seed', ip: null, ttl: n.ttl, ttls: n.ttls, flows: m.flows, sent: m.sent,
+        received: 0, rate_limited: m.rate_limited, health: m.rate_limited ? 'rl' : 'off', group: n.id };
+      nodes.push(node);
+      memberOf.set(`${n.id}|${m.flows[0]}`, node);
+    }
+  }
+  const at = (id, s) => (memberOf.get(`${id}|${s}`) || { id }).id;
+  const split = new Map();
+  const edges = [];
+  for (const e of G.edges) {
+    if (!state.expanded.has(e.src) && !state.expanded.has(e.dst)) { edges.push(e); continue; }
+    for (const s of e.flows) {
+      const k = `${at(e.src, s)}>${at(e.dst, s)}`;
+      if (!split.has(k)) split.set(k, { src: at(e.src, s), dst: at(e.dst, s), flows: [], silent: true, from: e.src });
+      split.get(k).flows.push(s);
+    }
+  }
+  // Split links are measured against the node they came from before
+  // expanding (a merged seed of 5 flows: each per-flow link is 1 of 5).
+  const byId = new Map(G.nodes.map(n => [n.id, n]));
+  for (const e of split.values()) {
+    const from = byId.get(e.from);
+    e.crossed = e.flows.length;
+    e.reached = from ? (from.kind === 'src' ? G.share_flows : from.flows.length) : 0;
+    e.share = G.share_flows && e.reached ? e.crossed / e.reached : null;
+    edges.push(e);
+  }
+  return { ...G, nodes, edges };
+}
+const isMerged = n => n && n.members && n.members.length > 1;
+function setExpanded(ids, on) {
+  for (const id of ids) on ? state.expanded.add(id) : state.expanded.delete(id);
+  const sel = state.graph.nodes.find(n => n.id === state.sel) || view().nodes.find(n => n.id === state.sel);
+  // A collapsed member's selection moves to its seed, and back.
+  if (!on && sel && sel.group && ids.includes(sel.group)) state.sel = sel.group;
+  if (on && ids.includes(state.sel)) {
+    const g = state.graph.nodes.find(n => n.id === state.sel);
+    if (g && g.members) state.sel = g.members[0].id;
+  }
+  redrawPath();
 }
 const totalFlows = () => (state.graph ? state.graph.sports.length : 0);
 // "x/y" in a flower centre if it fits, else just x (x/y is in the hover).
@@ -335,14 +389,22 @@ function renderFlows() {
   box.innerHTML = '';
   if (!state.graph) return;
   const focus = focusFlows();
+  const merged = state.graph.nodes.filter(isMerged);
+  const tools = merged.length
+    ? ` <button type="button" class="linkbtn" data-all="1">Expand all no-reply hops</button>${state.expanded.size ? ' <button type="button" class="linkbtn" data-all="0">Collapse all</button>' : ''}`
+    : '';
+  const wireTools = () => box.querySelectorAll('[data-all]').forEach(b => b.addEventListener('click', () =>
+    setExpanded(b.dataset.all === '1' ? merged.map(n => n.id) : [...state.expanded], b.dataset.all === '1')));
   if (!focus) {
-    box.innerHTML = `<span class="hint-s">Pick a hop to highlight the flows through it</span>`;
+    box.innerHTML = `<span class="hint-s">Pick a hop to highlight the flows through it</span>${tools}`;
+    wireTools();
     return;
   }
-  const n = state.graph.nodes.find(m => m.id === state.sel);
+  const n = view().nodes.find(m => m.id === state.sel);
   const where = state.sel === '__droop' ? 'that ended without reaching it' : `through ${n && n.ip ? n.ip : `TTL ${n ? n.ttl : '?'}`}`;
-  box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b> flows ${esc(where)}</span> <button type="button" class="linkbtn">Show all</button>`;
-  box.querySelector('button').addEventListener('click', () => select(null));
+  box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b> flows ${esc(where)}</span> <button type="button" class="linkbtn" id="show-all">Show all</button>${tools}`;
+  $('show-all').addEventListener('click', () => select(null));
+  wireTools();
 }
 
 // Adds a "droop" destination node when the run didn't reach it, linked
@@ -382,7 +444,46 @@ function labelText(g, x, y, str, cls) {
   el('rect', { x: (x - w / 2).toFixed(1), y: y - 10, width: w.toFixed(1), height: 13.5, rx: 3, class: 'lbl-bg' }, g);
   return text(g, x, y, str, cls);
 }
-const COLW = 150, X0 = 60, TOP = 50, ROWH = 112, MIN_H = 330;
+const COLW = 150, X0 = 60, TOP = 50, ROWH = 112, SEEDH = 60, MIN_H = 330;
+const rowH = n => (n.kind === 'seed' ? SEEDH : ROWH);
+let lastClick = { id: null, t: 0 };
+
+// Collapsed layout: columns by TTL; inside a column, nodes ordered by
+// where their neighbours sit (a few barycenter sweeps), so links cross
+// less. Spread evenly over the height of the busiest column.
+function layout(G) {
+  const cols = new Map();
+  for (const n of G.nodes) { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
+  const keys = [...cols.keys()].sort((a, b) => a - b);
+  for (const list of cols.values()) list.sort((a, b) => (a.ip ? 0 : 1) - (b.ip ? 0 : 1) || (a.ip && b.ip ? ipCmp(a.ip, b.ip) : a.id.localeCompare(b.id)));
+  const H = Math.max(MIN_H, ...[...cols.values()].map(l => l.reduce((h, n) => h + rowH(n), 0)));
+  const y = new Map();
+  const place = () => { for (const list of cols.values()) list.forEach((n, j) => y.set(n.id, (j + .5) / list.length)); };
+  place();
+  const nbr = new Map();  // id -> [[other id, weight], ...]
+  for (const e of G.edges) {
+    for (const [a, b] of [[e.src, e.dst], [e.dst, e.src]]) {
+      if (!nbr.has(a)) nbr.set(a, []);
+      nbr.get(a).push([b, e.flows.length]);
+    }
+  }
+  for (let sweep = 0; sweep < 6; sweep++) {
+    for (const k of sweep % 2 ? [...keys].reverse() : keys) {
+      const list = cols.get(k);
+      const bary = n => {
+        const ns = (nbr.get(n.id) || []).filter(([o]) => y.has(o));
+        const w = ns.reduce((a, [, c]) => a + c, 0);
+        return w ? ns.reduce((a, [o, c]) => a + y.get(o) * c, 0) / w : y.get(n.id);
+      };
+      const b = new Map(list.map(n => [n.id, bary(n)]));
+      list.sort((p, q) => b.get(p.id) - b.get(q.id));
+      list.forEach((n, j) => y.set(n.id, (j + .5) / list.length));
+    }
+  }
+  const pos = new Map();
+  for (const [ttl, list] of cols) list.forEach((n, j) => pos.set(n.id, [X0 + ttl * COLW, TOP + (j + .5) * H / list.length]));
+  return { pos, H, cols, keys };
+}
 function renderPath(animate) {
   const body = $('path-body'), run = cur();
   body.innerHTML = '';
@@ -392,19 +493,33 @@ function renderPath(animate) {
     pot(body.querySelector('svg'), 50, 40, 1, 31);
     return;
   }
-  const G = withDroop(state.graph, run);
+  const base = withDroop(state.graph, run);
+  const G = withDroop(view(), run);
   const focus = focusFlows(), total = totalFlows();
   const byId = new Map(G.nodes.map(n => [n.id, n]));
+  // Positions come from the collapsed graph, so expanding a seed only
+  // grows its own column: its members stack down from where the seed
+  // was, and the nodes below it in that column move down.
+  const L = layout(base);
+  const pos = new Map(L.pos);
+  let bottom = TOP + L.H;
+  for (const k of L.keys) {
+    let shift = 0;
+    for (const n of L.cols.get(k)) {
+      const [x, y0] = L.pos.get(n.id);
+      if (n.members && state.expanded.has(n.id)) {
+        n.members.forEach((m, i) => pos.set(m.id, [x, y0 + shift + i * SEEDH]));
+        shift += (n.members.length - 1) * SEEDH;
+      } else {
+        pos.set(n.id, [x, y0 + shift]);
+      }
+    }
+    bottom = Math.max(bottom, TOP + L.H + shift);
+  }
   const cols = new Map();
   for (const n of G.nodes) { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
-  const pos = new Map();
-  const H = Math.max(MIN_H, ROWH * Math.max(...[...cols.values()].map(l => l.length)));
-  for (const [ttl, list] of cols) {
-    list.sort((a, b) => (a.ip ? 0 : 1) - (b.ip ? 0 : 1) || (a.ip && b.ip ? ipCmp(a.ip, b.ip) : a.id.localeCompare(b.id)));
-    list.forEach((n, j) => pos.set(n.id, [X0 + ttl * COLW, TOP + (j + .5) * H / list.length]));
-  }
   const lastCol = Math.max(...cols.keys());
-  const W = X0 + lastCol * COLW + 90, HH = TOP + H + 46;
+  const W = X0 + lastCol * COLW + 90, HH = bottom + 46;
   const wrap = document.createElement('div');
   wrap.className = 'path-scroll';
   body.appendChild(wrap);
@@ -440,7 +555,7 @@ function renderPath(animate) {
     }
   }
   const notes = [];
-  if (G.edges.some(e => e.silent)) notes.push('Links touching a silent hop: a hop that doesn\'t answer is drawn once per flow, so their flow counts are split.');
+  if (G.edges.some(e => e.silent)) notes.push('Seeds are hops that didn\'t answer: whether a seed is one router or several is unknown, so the split around it is a best guess.');
   if (!state.graph.share_flows && state.graph.sports.length) notes.push('Pinned source ports only: how traffic splits across links isn\'t measured in this run.');
   if (notes.length) body.insertAdjacentHTML('beforeend', `<p class="path-note">${notes.map(esc).join(' ')}</p>`);
 
@@ -468,7 +583,12 @@ function renderPath(animate) {
     } else if (n.kind === 'seed') {
       el('circle', { cx: x, cy: y, r: 14, class: 'ring' }, g);
       seed(art, x, y, .85, sd, n.rate_limited);
-      labelText(g, x, y + 22, n.rate_limited ? 'rl?' : 'no reply', n.rate_limited ? 'lbl lbl-warn' : 'lbl');
+      const word = n.rate_limited ? 'rl?' : 'no reply';
+      labelText(g, x, y + 22, isMerged(n) ? `${word} · ${n.members.length} flows` : word, n.rate_limited ? 'lbl lbl-warn' : 'lbl');
+      if (isMerged(n)) {  // collapsed group: a small "+" to show there's more inside
+        el('circle', { cx: x + 12, cy: y - 11, r: 6, class: 'plus-bg' }, g);
+        el('path', { d: `M${x + 9} ${y - 11}h6M${x + 12} ${y - 14}v6`, class: 'plus' }, g);
+      }
     } else if (n.kind === 'dest') {
       el('circle', { cx: x, cy: y + 8, r: 40, class: 'ring' }, g);
       bloom(art, x, y, .9, sd, { label: countLabel(n.flows.length, total), health: n.health, answered: n.received, sent: n.sent, rl: n.rate_limited && lost > 0 });
@@ -481,7 +601,16 @@ function renderPath(animate) {
       labelText(g, x, y + 56, 'not reached', 'lbl lbl-loss');
     }
     const pick = () => select(n.id);
-    g.addEventListener('click', pick);
+    // Two clicks on the same seed within 400 ms expand / collapse it.
+    // Timed by hand: the first click redraws the path, so the browser's
+    // own dblclick may never reach the new element.
+    g.addEventListener('click', e => {
+      const now = Date.now(), twice = lastClick.id === n.id && now - lastClick.t < 400;
+      lastClick = { id: n.id, t: twice ? 0 : now };
+      if (twice && (isMerged(n) || n.group)) { setExpanded([n.group || n.id], !n.group); return; }
+      if (e.detail > 1) return;
+      pick();
+    });
     g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
   }
 
@@ -497,7 +626,14 @@ function renderPath(animate) {
 
 // Pick a node (again = unpick): highlight its flows, show its numbers.
 function select(id) {
+  // A table row for an expanded group selects its first member.
+  const g = id && state.graph.nodes.find(n => n.id === id);
+  if (g && g.members && state.expanded.has(id)) id = g.members[0].id;
   state.sel = state.sel === id ? null : id;
+  redrawPath();
+}
+function redrawPath() {
+  const id = state.sel;
   const wrap = document.querySelector('#path-body .path-scroll');
   const left = wrap ? wrap.scrollLeft : 0;
   renderFlows();
@@ -539,10 +675,13 @@ function nodeTitle(run, n, total) {
   const pick = 'Click to highlight its flows';
   if (n.kind === 'src') return `This probe (${run.src || ''})\n${total} flows start here`;
   if (n.kind === 'droop') return `${run.dst} not reached\n${pick}`;
-  if (n.kind === 'seed') return `TTL ${n.ttl}: no reply${n.rate_limited ? ' (probably ICMP rate limiting)' : ''}\n${flows}\n${pick}`;
+  if (n.kind === 'seed') {
+    const more = isMerged(n) ? `\n${n.members.length} flows had no reply here; double-click or use Expand in Details to show each` : n.group ? '\nDouble-click to collapse' : '';
+    return `TTL ${n.ttl}: no reply${n.rate_limited ? ' (probably ICMP rate limiting)' : ''}\n${flows}${more}\n${pick}`;
+  }
   const lines = [
     `${n.ip}${n.kind === 'dest' ? ' (destination)' : ''}`,
-    `TTL ${n.ttls.join(', ')}`,
+    `TTL ${n.ttls.join(', ')}${n.also_at && n.also_at.length ? ` (also seen at TTL ${n.also_at.join(', ')} on other flows)` : ''}`,
     `Latency min / avg / max: ${ms(n.rtt_min_ms)} / ${ms(n.rtt_avg_ms)} / ${ms(n.rtt_max_ms)} ms`,
     `Loss: ${pctOf(n)} (${n.received} of ${n.sent} answered)${n.rate_limited && n.received < n.sent ? ', probably ICMP rate limiting' : ''}`,
     flows,
@@ -598,7 +737,7 @@ function renderTable() {
 function renderDetails() {
   const run = cur(), box = $('details');
   if (!state.graph) { box.innerHTML = ''; return; }
-  const n = state.sel && state.graph.nodes.find(m => m.id === state.sel);
+  const n = state.sel && view().nodes.find(m => m.id === state.sel);
   if (state.sel === '__droop') {
     const last = Math.max(0, ...state.graph.nodes.filter(m => m.ip).map(m => m.ttl));
     box.innerHTML = `<h3>${esc(run.dst)}</h3><div class="sub">destination, not reached</div>
@@ -612,9 +751,13 @@ function renderDetails() {
     box.innerHTML = `<h3>This probe</h3><div class="sub">${esc(run.src || '')}</div>
       <dl><dt>Sends</dt><dd>${run.flows} flows × ${run.probes_per_hop ?? '?'} probes per hop</dd><dt>Mode</dt><dd>${run.mode === 'quick' ? 'Quick (adaptive)' : 'Fixed'}${run.stop_text ? `, stopped: ${esc(run.stop_text)}` : ''}</dd></dl>`;
   } else if (n.kind === 'seed') {
-    box.innerHTML = `<h3>No reply</h3><div class="sub">TTL ${n.ttl} · flow ${flowsTxt}</div>
-      <dl><dt>Answered</dt><dd>0 of ${n.sent}</dd></dl>
-      <p class="say">${n.rate_limited ? 'Later hops on this flow answered, so this is probably ICMP rate limiting at this router, not a real drop.' : 'Nothing answered at this TTL. If later hops are also silent, the path may be broken here.'}</p>`;
+    const btn = isMerged(n) ? '<button type="button" class="btn" id="seed-toggle">Expand</button>'
+      : n.group ? '<button type="button" class="btn" id="seed-toggle">Collapse</button>' : '';
+    const what = isMerged(n) ? `${n.members.length} flows, shown as one seed` : n.group ? 'one flow of an expanded group' : 'one flow';
+    box.innerHTML = `<h3>No reply</h3><div class="sub">TTL ${n.ttl} · ${what}</div>
+      <dl><dt>Answered</dt><dd>0 of ${n.sent}</dd><dt>Flows</dt><dd>${flowsTxt}</dd></dl>
+      <p class="say">${n.rate_limited ? 'Later hops on these flows answered, so this is probably ICMP rate limiting at a router, not a real drop.' : 'Nothing answered at this TTL. If later hops are also silent, the path may be broken here.'}${isMerged(n) ? ' These flows have the same router before and after this hop, so they are drawn as one seed; it may be one router or several.' : ''}</p>${btn}`;
+    if (btn) $('seed-toggle').addEventListener('click', () => setExpanded([n.group || n.id], !n.group));
   } else {
     box.innerHTML = `<h3>${esc(n.ip)}</h3><div class="sub">TTL ${n.ttls.join(', ')} · ${n.kind === 'dest' ? `destination · ${esc(run.dest_reply || 'reply')}` : 'router'}</div>
       <dl>
@@ -637,7 +780,7 @@ function renderGuide() {
       [g => blossom(g, 32, 24, { label: '4/4', health: 'warn', answered: 10, sent: 12, s: .95, seed: 72 }), 'Petal colour', 'Health: pink = answered every probe, orange = some loss, red = lost half or more.'],
       [g => blossom(g, 32, 24, { label: '2/4', health: 'loss', answered: 2, sent: 6, s: .95, seed: 73 }), 'Faint petals', 'The share of probes this router didn\'t answer.'],
       [g => blossom(g, 32, 24, { label: '2/4', health: 'rl', answered: 4, sent: 6, rl: true, s: .95, seed: 74 }), 'Dashed orange petals', 'Lost probes, but later hops answered, so the router is probably rate limiting its ICMP replies. Usually harmless.'],
-      [g => seed(g, 32, 22, 1, 74), 'Seed', 'No reply at all at this TTL for one flow.'],
+      [g => seed(g, 32, 22, 1, 74), 'Seed', 'No reply at this TTL. Flows with no reply between the same two routers share one seed (with a small +); select it and press Expand, or double-click, to see each flow.'],
       [g => bloom(g, 32, 15, .45, 75, { label: '4/4' }), 'Big flower', 'The destination answered (SYN-ACK = port open, RST = closed). The number = flows that reached it.'],
       [g => droop(g, 18, 6, .55, 76), 'Drooping flower', 'No flow reached the destination.'],
     ]],
@@ -647,7 +790,7 @@ function renderGuide() {
       [g => vine(g, [6, 24], [58, 24], { cls: 'v-warn', flows: 2, seed: 83 }), 'Solid orange', 'Next hop lost under half its probes, not explained by rate limiting. Worth watching.'],
       [g => vine(g, [6, 24], [58, 24], { cls: 'v-loss', flows: 2, seed: 84 }), 'Red', 'Next hop lost half or more of its probes.'],
       [g => vine(g, [6, 24], [58, 24], { cls: 'v-off', flows: 2, seed: 85 }), 'Grey dotted', 'Leads to a hop that never answered.'],
-      [g => { vine(g, [6, 15], [58, 15], { share: .75, seed: 86 }); text(g, 32, 9, '75%', 'lbl-share'); vine(g, [6, 37], [58, 37], { share: .25, seed: 87 }); text(g, 32, 31, '25%', 'lbl-share'); }, 'Thickness and %', 'Thicker = more of the previous router\'s flows took this link. Point at a line to see its share, e.g. 75% where a router splits traffic (ECMP), 100% where all flows went the same way.'],
+      [g => { vine(g, [6, 15], [58, 15], { share: .75, seed: 86 }); text(g, 32, 9, '75%', 'lbl-share'); vine(g, [6, 37], [58, 37], { share: .25, seed: 87 }); text(g, 32, 31, '25%', 'lbl-share'); }, 'Thickness and %', 'Thicker and darker = more of the previous router\'s flows took this link. Point at a line to see its share, e.g. 75% where a router splits traffic (ECMP), 100% where all flows went the same way.'],
     ]],
     ['Timeline buds', '(one per run)', [
       [g => bud(g, 32, 12, 'ok', 1.4, 91), 'Green', 'Destination reached, nothing unusual.'],

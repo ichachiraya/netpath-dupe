@@ -120,6 +120,17 @@ counts are split. Decisions: `docs/multipath-design.md`.
   = probably ICMP rate limiting). Always 8 petals, so the drawing scales
   to any flow or probe count. (First try had a health-coloured centre
   and an answered/lost ring: the user found it ugly, 2026-11-09.)
+- Graph layout (since 2026-11-09, `views.run_graph`): one node per
+  router per TTL ("ip@ttl"; hover says "also seen at TTL n"), so every
+  link goes one column right; the destination is one node ("dest") at
+  its last TTL. Silent hops between the same two nodes merge into one
+  seed ("*ttl|prev|next", with `members` = the per-flow seeds). The page
+  draws a merged seed with a small "+" and "no reply · N flows"; click
+  selects it like any hop; Expand / Collapse in Details (or two clicks)
+  shows its flows, growing only that column; "Expand all no-reply hops"
+  / "Collapse all" above the path. Columns are ordered by where their
+  neighbours sit (barycenter sweeps). Line thickness and darkness both
+  follow the share: thin links fade towards the paper.
 - Clicking a hop highlights the links of the flows through it and dims
   the rest (also fades unrelated table rows); click it again or "Show
   all" to clear. This replaced the per-sport dropdown.

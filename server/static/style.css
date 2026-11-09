@@ -183,6 +183,8 @@ td .mini { width: 14px; height: 22px; display: block; }
 /* Path labels sit on a white box (labelText in app.js), so lines pass under them. */
 .lbl-bg { fill: var(--card); opacity: .92; }
 .link.hl .v-ink { stroke-width: 2; }
+.plus-bg { fill: var(--card); stroke: var(--ink-soft); stroke-width: 1.2; }
+.plus { stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; }
 .dot { fill: var(--ink); }
 .vine { fill: none; stroke-linecap: round; }
 .v-ok { stroke: var(--leaf); } .v-warn { stroke: var(--warn); } .v-loss { stroke: var(--loss); }

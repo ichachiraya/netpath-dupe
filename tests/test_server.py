@@ -68,25 +68,27 @@ def test_node_ids_match_build_graph():
     assert views.hop_node_id(h2.__dict__, 40000) == _hop_node_id(h2, 40000)
 
 
+A, B1, B2 = "10.0.0.1@1", "10.0.2.1@2", "10.0.2.2@2"  # node ids: router@TTL
+
+
 def test_run_graph_merges_stats_per_node(store):
     g = views.run_graph(as_run(store, result()))
     nodes = {n["id"]: n for n in g["nodes"]}
     assert g["sports"] == [40000, 40001]
     assert g["max_ttl_seen"] == 3
     assert nodes["src"]["kind"] == "src"
-    gw = nodes["10.0.0.1"]
-    assert (gw["kind"], gw["ttl"], gw["sent"], gw["received"], gw["health"]) == ("hop", 1, 6, 6, "ok")
+    gw = nodes[A]
+    assert (gw["kind"], gw["ip"], gw["ttl"], gw["sent"], gw["received"], gw["health"]) == ("hop", "10.0.0.1", 1, 6, 6, "ok")
     assert gw["rtt_min_ms"] == pytest.approx(.3) and gw["rtt_max_ms"] == pytest.approx(.9)
     assert gw["rtt_avg_ms"] == pytest.approx(.6)
-    assert sorted(gw["flows"]) == [40000, 40001]
-    b = nodes["10.0.2.2"]
+    assert sorted(gw["flows"]) == [40000, 40001] and gw["also_at"] == []
+    b = nodes[B2]
     assert (b["received"], b["rate_limited"], b["health"], b["loss_pct"]) == (2, True, "rl", 33.3)
-    dest = nodes[DST]
-    assert dest["kind"] == "dest" and dest["sent"] == 6
+    dest = nodes["dest"]
+    assert dest["kind"] == "dest" and dest["ip"] == DST and dest["sent"] == 6
     assert g["run"]["dest_reply"] == "SYN-ACK"
     assert {(e["src"], e["dst"]) for e in g["edges"]} == {
-        ("src", "10.0.0.1"), ("10.0.0.1", "10.0.2.1"), ("10.0.0.1", "10.0.2.2"),
-        ("10.0.2.1", DST), ("10.0.2.2", DST),
+        ("src", A), (A, B1), (A, B2), (B1, "dest"), (B2, "dest"),
     }
 
 
@@ -94,12 +96,23 @@ def test_run_graph_one_flow(store):
     run = as_run(store, result())
     g = views.run_graph(run, sport=40000)
     ids = {n["id"] for n in g["nodes"]}
-    assert ids == {"src", "10.0.0.1", "10.0.2.1", DST}
+    assert ids == {"src", A, B1, "dest"}
     assert all(e["flows"] == [40000] for e in g["edges"])
-    gw = next(n for n in g["nodes"] if n["id"] == "10.0.0.1")
-    assert gw["sent"] == 3
+    gw = next(n for n in g["nodes"] if n["id"] == A)
+    assert gw["flows"] == [40000]
     with pytest.raises(KeyError):
         views.run_graph(run, sport=1)
+
+
+def test_same_router_at_two_ttls_is_two_nodes_and_dest_is_rightmost(store):
+    # Flow b takes one hop more: 10.0.5.5 is hop 2 on flow a, hop 3 on b.
+    flows = [
+        flow(40000, [hop(1, "10.0.0.1"), hop(2, "10.0.5.5"), hop(3, DST)]),
+        flow(40001, [hop(1, "10.0.0.1"), hop(2, "10.0.4.4"), hop(3, "10.0.5.5"), hop(4, DST)]),
+    ]
+    nodes = {n["id"]: n for n in views.run_graph(as_run(store, result(flows=flows)))["nodes"]}
+    assert nodes["10.0.5.5@2"]["also_at"] == [3] and nodes["10.0.5.5@3"]["also_at"] == [2]
+    assert nodes["dest"]["ttl"] == 4 and nodes["dest"]["ttls"] == [3, 4]
 
 
 def edge_map(g):
@@ -113,12 +126,12 @@ def test_edge_share_is_split_at_the_source_node(store):
     g = views.run_graph(as_run(store, result(flows=flows)))
     e = edge_map(g)
     assert g["share_flows"] == 4
-    assert (e[("src", "10.0.0.1")]["crossed"], e[("src", "10.0.0.1")]["reached"], e[("src", "10.0.0.1")]["share"]) == (4, 4, 1.0)
-    a, b = e[("10.0.0.1", "10.0.2.1")], e[("10.0.0.1", "10.0.2.2")]
+    assert (e[("src", A)]["crossed"], e[("src", A)]["reached"], e[("src", A)]["share"]) == (4, 4, 1.0)
+    a, b = e[(A, B1)], e[(A, B2)]
     assert (a["crossed"], a["reached"], a["share"]) == (3, 4, 0.75)
     assert (b["crossed"], b["reached"], b["share"]) == (1, 4, 0.25)
     # Denominator is the flows that reached the edge's source, not the run.
-    c = e[("10.0.2.2", DST)]
+    c = e[(B2, "dest")]
     assert (c["crossed"], c["reached"], c["share"]) == (1, 1, 1.0)
     assert not any(x["silent"] for x in g["edges"])
 
@@ -126,8 +139,8 @@ def test_edge_share_is_split_at_the_source_node(store):
 def test_edge_share_ignores_the_flow_filter(store):
     run = as_run(store, result())
     e = edge_map(views.run_graph(run, sport=40000))
-    assert list(e) == [("src", "10.0.0.1"), ("10.0.0.1", "10.0.2.1"), ("10.0.2.1", DST)]
-    assert (e[("10.0.0.1", "10.0.2.1")]["crossed"], e[("10.0.0.1", "10.0.2.1")]["reached"]) == (1, 2)
+    assert list(e) == [("src", A), (A, B1), (B1, "dest")]
+    assert (e[(A, B1)]["crossed"], e[(A, B1)]["reached"]) == (1, 2)
 
 
 def test_edge_share_counts_random_flows_only(store):
@@ -135,9 +148,9 @@ def test_edge_share_counts_random_flows_only(store):
     flows[1].kind = "pinned"
     e = edge_map(g := views.run_graph(as_run(store, result(flows=flows))))
     assert g["share_flows"] == 1
-    assert (e[("10.0.0.1", "10.0.2.1")]["crossed"], e[("10.0.0.1", "10.0.2.1")]["reached"]) == (1, 1)
+    assert (e[(A, B1)]["crossed"], e[(A, B1)]["reached"]) == (1, 1)
     # The pinned flow's own edge is drawn, but no random flow took it.
-    assert e[("10.0.0.1", "10.0.2.2")]["share"] == 0.0
+    assert e[(A, "10.0.2.2@2")]["share"] == 0.0
     for f in flows:
         f.kind = "pinned"
     g = views.run_graph(as_run(store, result(flows=flows)))
@@ -152,26 +165,29 @@ def test_edge_share_old_runs_without_kind_count_as_random(store):
     assert views.run_graph(run)["share_flows"] == 2
 
 
-def test_edges_at_silent_hops_are_marked(store):
-    flows = [
-        flow(40000, [hop(1, "10.0.0.1"), hop(2, None, recv=0), hop(3, DST)]),
-        flow(40001, [hop(1, "10.0.0.1"), hop(2, None, recv=0), hop(3, DST)]),
-    ]
-    e = edge_map(views.run_graph(as_run(store, result(flows=flows))))
-    into = e[("10.0.0.1", "*ttl2f40000")]
-    assert into["silent"] and (into["crossed"], into["reached"]) == (1, 2)
-    out = e[("*ttl2f40000", DST)]
-    assert out["silent"] and (out["crossed"], out["reached"], out["share"]) == (1, 1, 1.0)
-    assert not e[("src", "10.0.0.1")]["silent"]
+def test_silent_hops_between_the_same_routers_merge_into_one_seed(store):
+    flows = [flow(40000 + i, [hop(1, "10.0.0.1"), hop(2, None, recv=0), hop(3, DST)]) for i in range(7)]
+    flows.append(flow(40007, [hop(1, "10.0.0.1"), hop(2, None, recv=0), hop(3, "10.0.3.3"), hop(4, DST)]))
+    g = views.run_graph(as_run(store, result(flows=flows)))
+    seeds = [n for n in g["nodes"] if n["kind"] == "seed"]
+    assert len(seeds) == 2  # 7 flows -> dest merge; the 8th goes elsewhere next
+    big = next(n for n in seeds if len(n["flows"]) == 7)
+    assert big["id"] == f"*2|{A}|dest" and len(big["members"]) == 7
+    assert big["members"][0] == {"id": "*ttl2f40000", "flows": [40000], "sent": 3, "rate_limited": False}
+    e = edge_map(g)
+    into, out = e[(A, big["id"])], e[(big["id"], "dest")]
+    assert into["silent"] and (into["crossed"], into["reached"]) == (7, 8)
+    assert out["silent"] and (out["crossed"], out["reached"], out["share"]) == (7, 7, 1.0)
+    assert not e[("src", A)]["silent"]
 
 
 def test_timeout_is_a_seed_and_real_loss_is_loss(store):
     flows = [flow(40000, [hop(1, "10.0.0.1"), hop(2, None, recv=0), hop(3, "10.0.3.1", recv=1)], reached=False)]
     g = views.run_graph(as_run(store, result(flows=flows)))
     nodes = {n["id"]: n for n in g["nodes"]}
-    seed = nodes["*ttl2f40000"]
+    seed = nodes[f"*2|{A}|10.0.3.1@3"]
     assert (seed["kind"], seed["health"], seed["ttl"]) == ("seed", "off", 2)
-    assert nodes["10.0.3.1"]["health"] == "loss"
+    assert nodes["10.0.3.1@3"]["health"] == "loss"
 
 
 def test_timeline_statuses(store):

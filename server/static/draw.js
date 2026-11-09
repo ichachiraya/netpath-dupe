@@ -173,8 +173,10 @@ function vine(g, a, b, { flows = 1, share = null, cls = 'v-ok', leaf = false, se
   const r = rng(sd), mx = (a[0] + b[0]) / 2;
   const c1 = [mx + jit(r, 5), a[1] + jit(r, 2)], c2 = [mx + jit(r, 5), b[1] + jit(r, 2)];
   const d = `M${f(a[0])} ${f(a[1])} C${f(c1[0])} ${f(c1[1])} ${f(c2[0])} ${f(c2[1])} ${f(b[0])} ${f(b[1])}`;
-  el('path', { d, class: `vine ${cls}`, 'stroke-width': share == null ? 1.5 + flows : 1.5 + 8.5 * share, transform: 'translate(1.2 1.1)' }, g);
-  el('path', { d, class: 'v-ink', 'stroke-dasharray': cls === 'v-off' ? '2 6' : (cls === 'v-rl' ? '7 6' : 'none') }, g);
+  // Thicker and darker = more flows: thin links fade towards the paper.
+  const op = share == null ? 1 : (.3 + .7 * share).toFixed(2);
+  el('path', { d, class: `vine ${cls}`, 'stroke-width': share == null ? 1.5 + flows : 1.5 + 8.5 * share, opacity: op, transform: 'translate(1.2 1.1)' }, g);
+  el('path', { d, class: 'v-ink', opacity: op, 'stroke-dasharray': cls === 'v-off' ? '2 6' : (cls === 'v-rl' ? '7 6' : 'none') }, g);
   if (leaf) {
     const p = bez(a, c1, c2, b, .4), q = bez(a, c1, c2, b, .42);
     const th = Math.atan2(q[1] - p[1], q[0] - p[0]) - 1.1;
