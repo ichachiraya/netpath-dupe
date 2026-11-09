@@ -299,6 +299,7 @@ input[aria-invalid="true"] { border-color: var(--loss); background: var(--loss-t
 .mode input { margin-top: 4px; accent-color: var(--ink); }
 .mode.unavailable { opacity: .55; cursor: not-allowed; }
 .mode select { font: 500 .85rem var(--f-mono); padding: 1px 4px; width: auto; }
+.mode input.inline-num { width: 3.6em; padding: 1px 6px; font-size: .85rem; display: inline-block; }
 .tag { font-size: .72rem; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--ok-tint); color: var(--ok-text); }
 .tag.soon { background: var(--off-tint); color: var(--off-text); }
 

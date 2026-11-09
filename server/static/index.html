@@ -120,7 +120,9 @@
             flows, about a minute at most. Every interval.</span></span></label>
           <label class="mode"><input type="radio" name="mode" value="fixed">
             <span><b>Fixed flows</b> <span class="tag soon" data-mode="fixed">coming next</span><br>
-            <span class="f-help">Exactly the number of flows you set, every interval. Flows aren't paths: 4 paths need about 16 flows.</span></span></label>
+            <span class="f-help">Exactly
+            <input id="f-flows" class="inline-num" inputmode="numeric" value="16" aria-label="Number of flows">
+            flows every interval (1-16). Flows aren't paths: 4 paths need about 16 flows to see them all.</span></span></label>
           <label class="mode"><input type="radio" name="mode" value="full">
             <span><b>Full discovery</b> <span class="tag soon" data-mode="full">coming later</span><br>
             <span class="f-help">Probes hop by hop until it's 95% sure every path is found; on demand or daily, then normal runs reuse its ports.</span></span></label>

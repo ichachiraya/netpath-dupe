@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status: phases 0-2 built (uncommitted). Each later phase
+Status: phases 0-3 built. Next: a demo of phases 0-3 on production, then phase 4 (needs approval). Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -158,9 +158,9 @@ from the last runs after a restart. Built in phase 2.
 | Phase | Scope | Rough effort | Gate |
 |---|---|---|---|
 | 0 | This document; `deploy/README.md` source-IP note. | done | |
-| 1 | Transit likelihood (decision 2): `kind` marker on flows, "x of y" per edge in `server/views.py`, line thickness, hover, silent-hop note. Today's flowers stay. | **built 2026-11-09** (uncommitted) | approved |
-| 2 | Retention (3); per-destination rate limit (4); port ranges moved (1); block detection (6); mode per target (migration 0004: Quick default / Fixed / Full discovery); Quick adaptive; form with mode + one-line explanations; busy meter from mode and flow count; **UI redesign** (below). | **built 2026-11-09** (uncommitted) | approved |
-| 3 | Fixed flows: flows field + hint. Schema already there from phase 2. | 0.5 day | approval |
+| 1 | Transit likelihood (decision 2): `kind` marker on flows, "x of y" per edge in `server/views.py`, line thickness, hover, silent-hop note. Today's flowers stay. | **built 2026-11-09** | approved |
+| 2 | Retention (3); per-destination rate limit (4); port ranges moved (1); block detection (6); mode per target (migration 0004: Quick default / Fixed / Full discovery); Quick adaptive; form with mode + one-line explanations; busy meter from mode and flow count; **UI redesign** (below). | **built 2026-11-09** | approved |
+| 3 | Fixed flows: flows field + hint. Schema already there from phase 2. | **built 2026-11-09** | approved |
 | — | **Demo of phases 0-3.** | | demo |
 | 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | 4-5 days | approval |
 | 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | 2-3 days | approval |

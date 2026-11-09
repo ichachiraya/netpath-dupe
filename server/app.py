@@ -34,8 +34,8 @@ from pydantic import BaseModel
 from probe.storage import DuplicateTargetError, ResultStore, StorageError, check_schema, open_store
 from probe.targets import (
     AVAILABLE_MODES, DEFAULT_INTERVAL, DEFAULT_MAX_FLOWS, DEFAULT_PORT, MAX_ENABLED_TARGETS, MAX_FLOWS, MIN_MAX_FLOWS,
-    QUICK_BUDGET_S, TargetError, normalize_host, normalize_interval, normalize_max_flows, normalize_mode,
-    normalize_name, normalize_port,
+    QUICK_BUDGET_S, TargetError, check_mode_fields, normalize_flows, normalize_host, normalize_interval,
+    normalize_max_flows, normalize_mode, normalize_name, normalize_port,
 )
 from server import views
 
@@ -57,6 +57,7 @@ class TargetIn(BaseModel):
     enabled: Optional[bool] = None
     mode: Optional[str] = None
     max_flows: Optional[object] = None
+    flows: Optional[object] = None
 
 
 def _field_error(status: int, field: str, message: str) -> HTTPException:
@@ -124,6 +125,8 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
             name = normalize_name(body.name)
             mode = normalize_mode(body.mode)
             max_flows = normalize_max_flows(body.max_flows)
+            flows = normalize_flows(body.flows)
+            check_mode_fields(mode, flows)
         except TargetError as exc:
             raise _field_error(422, exc.field, str(exc))
         enabled = True if body.enabled is None else body.enabled
@@ -131,7 +134,7 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
             raise _field_error(422, "host", f"A probe runs at most {MAX_ENABLED_TARGETS} targets. Turn one off first.")
         try:
             return store.add_target(host, port, name=name, interval_s=interval_s, enabled=enabled,
-                                    mode=mode, max_flows=max_flows)
+                                    mode=mode, max_flows=max_flows, flows=flows)
         except DuplicateTargetError:
             raise _field_error(409, "host", _duplicate_message(store, host, port))
 
@@ -152,6 +155,12 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
                 fields["mode"] = normalize_mode(fields["mode"])
             if "max_flows" in fields:
                 fields["max_flows"] = normalize_max_flows(fields["max_flows"])
+            if "flows" in fields:
+                fields["flows"] = normalize_flows(fields["flows"])
+            if "mode" in fields or "flows" in fields:
+                current = next((t for t in store.list_targets() if t["id"] == target_id), None)
+                if current is not None:
+                    check_mode_fields(fields.get("mode", current["mode"]), fields.get("flows", current["flows"]))
         except TargetError as exc:
             raise _field_error(422, exc.field, str(exc))
         if fields.get("enabled") is None:

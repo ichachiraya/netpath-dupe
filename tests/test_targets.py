@@ -69,7 +69,8 @@ def test_modes_and_flow_cap():
 
     assert MAX_FLOWS == MAX_SAFE_FLOWS
     assert normalize_mode(None) == normalize_mode(" Quick ") == "quick"
-    for mode, fragment in (("fixed", "Only Quick"), ("full", "Only Quick"), ("turbo", "Unknown mode")):
+    assert normalize_mode("fixed") == "fixed"
+    for mode, fragment in (("full", "isn't available yet"), ("turbo", "Unknown mode")):
         with pytest.raises(TargetError) as e:
             normalize_mode(mode)
         assert e.value.field == "mode" and fragment in str(e.value)
@@ -78,3 +79,18 @@ def test_modes_and_flow_cap():
         with pytest.raises(TargetError) as e:
             normalize_max_flows(bad)
         assert e.value.field == "max_flows"
+
+
+def test_fixed_flows():
+    from probe.targets import check_mode_fields, normalize_flows
+
+    assert normalize_flows(None) is None and normalize_flows("16") == 16 and normalize_flows(1) == 1
+    for bad in (0, 17, "x"):
+        with pytest.raises(TargetError) as e:
+            normalize_flows(bad)
+        assert e.value.field == "flows"
+    check_mode_fields("fixed", 8)
+    check_mode_fields("quick", None)
+    with pytest.raises(TargetError) as e:
+        check_mode_fields("fixed", None)
+    assert e.value.field == "flows" and "16" in str(e.value)

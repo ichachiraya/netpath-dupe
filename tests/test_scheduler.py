@@ -523,6 +523,10 @@ def test_options_for_quick_and_backoff():
     assert (q.adaptive, q.flows, q.step, q.max_flows, q.budget_s, q.max_pps) == (True, 4, 4, 8, 60.0, 20.0)
     b = sched.options_for(base, Target("h", 443, mode="quick", backed_off=True))
     assert (b.adaptive, b.flows, b.max_flows) == (True, 2, 2)
+    fx = sched.options_for(base, Target("h", 443, mode="fixed", flows=12))
+    assert (fx.adaptive, fx.flows, fx.ports_needed) == (False, 12, 12)
+    fb = sched.options_for(base, Target("h", 443, mode="fixed", flows=12, backed_off=True))
+    assert (fb.adaptive, fb.flows) == (False, 2)
 
 
 def test_managed_targets_carry_mode_and_reserve_16_ports(db):
@@ -622,3 +626,10 @@ def test_parse_args_retention_and_pps_from_env():
     assert (a.keep_full_days, a.keep_days, a.max_pps) == (7, 0, 5.0)
     with pytest.raises(SystemExit):
         parse_args(["--keep-full-days", "10", "--keep-days", "5"], {})
+
+
+def test_managed_fixed_target_carries_its_flows(db):
+    db.add_target("192.0.2.1", 443, mode="fixed", flows=12)
+    s, _, _, _ = make_managed(db, max_runs=1)
+    t = s.load_targets()[0]
+    assert (t.mode, t.flows) == ("fixed", 12)

@@ -308,7 +308,7 @@ function renderSummary() {
   if (run.probe_status === 'local_network_down') {
     facts.push(`<span>local network down: <b>${esc(run.probe_status_reason || 'unknown reason')}</b></span>`);
   } else {
-    const mode = run.mode === 'quick' ? 'Quick' : 'Fixed';
+    const mode = run.mode === 'quick' ? 'Quick' : 'Fixed flows';
     facts.push(`<span>${mode} · <b>${run.flows}</b> flows · <b>${run.probes_per_hop ?? '?'}</b> probes per hop${run.duration_s != null ? ` · took <b>${Math.round(run.duration_s)}</b> s` : ''}</span>`);
     if (run.stop_text) {
       const early = run.stop_reason === 'time_budget' || run.stop_reason === 'flow_cap';

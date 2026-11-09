@@ -12,7 +12,8 @@ const TargetsPage = (() => {
     if (lr && lr.duration_s != null) return lr.duration_s;
     const down = lr && lr.status === 'loss';
     if ((t.mode || 'quick') === 'quick') return down ? 65 : 27;
-    return down ? 100 : 10;
+    const n = t.flows || 3;  // fixed: ~2.5 s per flow if it answers, ~33 s if not
+    return n * (down ? 33 : 2.5);
   }
   const capOf = t => t.max_flows || info().default_max_flows || 16;
   let editing = null;      // id of the target in the form, or null = adding
@@ -48,7 +49,8 @@ const TargetsPage = (() => {
   function every(t) {
     const s = t.interval_s || defInt();
     const txt = s < 3600 ? `${Math.round(s / 60)} min` : `${+(s / 3600).toFixed(1)} h`;
-    const how = t.managed ? `<span class="t-sub">${(t.mode || 'quick') === 'quick' ? `Quick · up to ${capOf(t)} flows` : esc(t.mode)}</span>` : '';
+    const mode = t.mode || 'quick';
+    const how = !t.managed ? '' : `<span class="t-sub">${mode === 'quick' ? `Quick · up to ${capOf(t)} flows` : mode === 'fixed' ? `Fixed · ${t.flows} flows` : esc(mode)}</span>`;
     return (t.interval_s ? txt : `${txt} <span class="t-sub" style="display:inline">default</span>`) + how;
   }
 
@@ -179,7 +181,7 @@ const TargetsPage = (() => {
     for (const k of ['host', 'port']) { $(`m-${k}`).textContent = ''; $(`f-${k}`).setAttribute('aria-invalid', 'false'); }
     $('m-mode').textContent = '';
     if (!err) return;
-    if (err.field === 'mode' || err.field === 'max_flows') { $('m-mode').textContent = err.message; return; }
+    if (['mode', 'max_flows', 'flows'].includes(err.field)) { $('m-mode').textContent = err.message; return; }
     const field = err.field === 'port' ? 'port' : 'host';  // interval/name errors shown under host too
     $(`m-${field}`).textContent = err.message;
     $(`f-${field}`).setAttribute('aria-invalid', 'true');
@@ -193,7 +195,7 @@ const TargetsPage = (() => {
     $('f-cancel').hidden = false;
     $('f-host').value = t.host; $('f-port').value = t.port; $('f-name').value = t.name || '';
     setInterval_(t.interval_s);
-    setMode(t.mode || 'quick', t.max_flows);
+    setMode(t.mode || 'quick', t.max_flows, t.flows);
     $('f-ok').textContent = '';
     showErrs(null);
     render();
@@ -207,7 +209,7 @@ const TargetsPage = (() => {
     $('form').reset();
     $('f-port').value = '443';
     setInterval_(null);
-    setMode('quick', null);
+    setMode('quick', null, null);
     showErrs(null);
   }
   // The interval <select>: default option label follows the server's default.
@@ -224,9 +226,10 @@ const TargetsPage = (() => {
     sel.value = v;
   }
 
-  function setMode(mode, maxFlows) {
+  function setMode(mode, maxFlows, flows) {
     const r = $('form').querySelector(`input[name="mode"][value="${mode}"]`);
     if (r) r.checked = true;
+    $('f-flows').value = flows || 16;
     const sel = $('f-cap'), v = maxFlows ? String(maxFlows) : '';
     if (v && !sel.querySelector(`option[value="${v}"]`)) {
       const o = document.createElement('option');
@@ -254,6 +257,7 @@ const TargetsPage = (() => {
       mode: ($('form').querySelector('input[name="mode"]:checked') || {}).value || 'quick',
       max_flows: $('f-cap').value ? Number($('f-cap').value) : null,
     };
+    if (body.mode === 'fixed') body.flows = $('f-flows').value;
     $('f-submit').disabled = true;
     try {
       if (editing !== null) {
@@ -268,7 +272,8 @@ const TargetsPage = (() => {
         const saved = await send('POST', '/v1/targets', body);
         justAdded = saved.id;
         stopEdit();
-        $('f-ok').textContent = `Added ${saved.host}:${saved.port}. It runs right away (Quick, up to ${capOf(saved)} flows), then every ${Math.round((saved.interval_s || defInt()) / 60)} min.`;
+        const how = saved.mode === 'fixed' ? `${saved.flows} flows` : `Quick, up to ${capOf(saved)} flows`;
+        $('f-ok').textContent = `Added ${saved.host}:${saved.port}. It runs right away (${how}), then every ${Math.round((saved.interval_s || defInt()) / 60)} min.`;
       }
       await reload();
     } catch (err) {
@@ -298,6 +303,10 @@ const TargetsPage = (() => {
     $('f-cancel').addEventListener('click', () => { stopEdit(); render(); });
     for (const k of ['host', 'port']) $(`f-${k}`).addEventListener('input', () => { $(`m-${k}`).textContent = ''; $(`f-${k}`).setAttribute('aria-invalid', 'false'); });
     setInterval_(null);
+    // Typing a number into a mode's field picks that mode.
+    const pick = mode => () => { const r = $('form').querySelector(`input[name="mode"][value="${mode}"]`); if (r && !r.disabled) r.checked = true; };
+    $('f-flows').addEventListener('focus', pick('fixed'));
+    $('f-cap').addEventListener('focus', pick('quick'));
   }
 
   return {

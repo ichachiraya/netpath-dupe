@@ -83,6 +83,8 @@ class Target:
     # flow cap (None = default). None mode = the scheduler's --flows.
     mode: Optional[str] = None
     max_flows: Optional[int] = None
+    # Fixed mode's exact number of flows.
+    flows: Optional[int] = None
     # Set per run: the target looked blocked, run it with fewer flows.
     backed_off: bool = False
 
@@ -133,6 +135,8 @@ def options_for(base: ProbeOptions, target: Target) -> ProbeOptions:
     opts = base
     if target.mode == "quick":
         opts = ProbeOptions.quick(base, target.max_flows)
+    elif target.mode == "fixed" and target.flows:
+        opts = dataclasses.replace(base, adaptive=False, flows=target.flows)
     if target.backed_off:
         n = blocking.BACKOFF_FLOWS
         opts = dataclasses.replace(opts, flows=n, max_flows=n)
@@ -325,7 +329,8 @@ class ManagedScheduler(Scheduler):
         if len(rows) > MAX_ENABLED_TARGETS:
             log.warning("%d targets enabled, running only the first %d", len(rows), MAX_ENABLED_TARGETS)
             rows = rows[:MAX_ENABLED_TARGETS]
-        targets = [Target(r["host"], r["port"], r["interval_s"], r.get("mode") or "quick", r.get("max_flows"))
+        targets = [Target(r["host"], r["port"], r["interval_s"], r.get("mode") or "quick", r.get("max_flows"),
+                          r.get("flows"))
                    for r in rows]
         keys = {(t.host, t.port) for t in targets}
         if keys != self.loaded_keys:

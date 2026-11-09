@@ -147,8 +147,9 @@ Notes for working on pathprobe. See README.md for usage.
   phase 4 discovery worker), `tracer.DstRateLimiter` (20 pps per
   destination IP), retention (`ResultStore.prune_runs`, hourly in the
   scheduler), block detection + back-off (`probe/blocking.py`, run
-  status `possibly_blocked`). Fixed flows (phase 3) and Full discovery
-  (phase 4) are refused by `probe.targets.normalize_mode` until built.
+  status `possibly_blocked`). Phase 3 = Fixed flows (`targets.flows`,
+  exact count every interval). Full discovery (phase 4) is refused by
+  `probe.targets.normalize_mode` until built.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.

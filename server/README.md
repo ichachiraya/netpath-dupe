@@ -41,7 +41,7 @@ pathprobe-server --db sqlite:///data/pathprobe.db
 | Path | Returns |
 |---|---|
 | `GET /v1/targets` | the targets table, then hosts that only have runs (`managed: false`), each with `last_run` (status/label/time); plus `editable`, `default_interval_s`, `max_enabled` |
-| `POST /v1/targets` | add `{host, port, name, interval_s, enabled}`; 201 + the target |
+| `POST /v1/targets` | add `{host, port, name, interval_s, enabled, mode, max_flows, flows}` (mode `quick` default or `fixed`; Fixed needs `flows` 1-16, Quick's `max_flows` 4-16 or null); 201 + the target |
 | `PATCH /v1/targets/{id}` | change any of those fields (turning off = `{"enabled": false}`) |
 | `DELETE /v1/targets/{id}` | delete the target and all its runs; returns `{target, deleted_runs}` |
 | `DELETE /v1/runs?host=&port=` | delete the runs of a host that isn't a target (409 if it is); returns `{deleted_runs}` |

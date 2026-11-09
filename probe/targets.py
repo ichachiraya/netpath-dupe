@@ -24,7 +24,7 @@ MAX_ENABLED_TARGETS = 50
 MODE_QUICK, MODE_FIXED, MODE_FULL = "quick", "fixed", "full"
 MODES = (MODE_QUICK, MODE_FIXED, MODE_FULL)
 # Built so far; the others are refused until their phase is built.
-AVAILABLE_MODES = (MODE_QUICK,)
+AVAILABLE_MODES = (MODE_QUICK, MODE_FIXED)
 QUICK_FIRST = 4
 QUICK_STEP = 4
 DEFAULT_MAX_FLOWS = 16
@@ -113,7 +113,7 @@ def normalize_mode(mode) -> str:
     if mode not in MODES:
         raise TargetError("mode", f"Unknown mode {mode!r}: use quick, fixed or full.")
     if mode not in AVAILABLE_MODES:
-        raise TargetError("mode", "Only Quick is available so far; Fixed flows and Full discovery come next.")
+        raise TargetError("mode", "Full discovery isn't available yet; use Quick or Fixed flows.")
     return mode
 
 
@@ -128,6 +128,25 @@ def normalize_max_flows(value) -> Optional[int]:
     if not MIN_MAX_FLOWS <= n <= MAX_FLOWS:
         raise TargetError("max_flows", f"Flow cap must be between {MIN_MAX_FLOWS} and {MAX_FLOWS}.")
     return n
+
+
+def normalize_flows(value) -> Optional[int]:
+    """Fixed mode's exact flow count (1..MAX_FLOWS); None if not given."""
+    if value is None or value == "":
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise TargetError("flows", "Flows must be a whole number.") from None
+    if not 1 <= n <= MAX_FLOWS:
+        raise TargetError("flows", f"Flows must be between 1 and {MAX_FLOWS}.")
+    return n
+
+
+def check_mode_fields(mode: str, flows: Optional[int]) -> None:
+    """Fixed needs its flow count."""
+    if mode == MODE_FIXED and flows is None:
+        raise TargetError("flows", "Fixed flows needs a number of flows (4 paths: about 16).")
 
 
 def normalize_target(host, port=DEFAULT_PORT, interval_s=None) -> Tuple[str, int, Optional[int]]:

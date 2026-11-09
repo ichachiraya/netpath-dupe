@@ -205,13 +205,13 @@ def test_deletes_need_edits_and_json(client, editor, store):
 def test_target_mode_and_flow_cap(editor):
     t = editor.post("/v1/targets", json={"host": "9.9.9.9", "max_flows": "8"}).json()
     assert (t["mode"], t["max_flows"]) == ("quick", 8)
-    r = editor.post("/v1/targets", json={"host": "9.9.9.8", "mode": "fixed"})
+    r = editor.post("/v1/targets", json={"host": "9.9.9.8", "mode": "full"})
     assert r.status_code == 422 and r.json()["detail"]["field"] == "mode"
     r = editor.patch(f"/v1/targets/{t['id']}", json={"max_flows": 40})
     assert r.status_code == 422 and r.json()["detail"]["field"] == "max_flows"
     assert editor.patch(f"/v1/targets/{t['id']}", json={"max_flows": None}).json()["max_flows"] is None
     body = editor.get("/v1/targets").json()
-    assert body["modes"] == ["quick"] and body["default_max_flows"] == 16 and body["quick_budget_s"] == 60.0
+    assert body["modes"] == ["quick", "fixed"] and body["default_max_flows"] == 16 and body["quick_budget_s"] == 60.0
 
 
 def test_page_is_never_cached_blindly(client):
@@ -227,3 +227,17 @@ def test_possibly_blocked_run_in_timeline_and_meta(client, store):
     runs = client.get(f"/v1/runs?host={DST}&port=443").json()["runs"]
     last = runs[-1]
     assert (last["status"], last["label"], last["mode"], last["backed_off"]) == ("loss", "Possibly blocked", "quick", True)
+
+
+def test_fixed_flows_target(editor):
+    r = editor.post("/v1/targets", json={"host": "9.9.9.9", "mode": "fixed"})
+    assert r.status_code == 422 and r.json()["detail"]["field"] == "flows"
+    t = editor.post("/v1/targets", json={"host": "9.9.9.9", "mode": "fixed", "flows": "12"}).json()
+    assert (t["mode"], t["flows"]) == ("fixed", 12)
+    # Switching to Fixed later also needs flows; Quick back keeps them stored.
+    q = editor.post("/v1/targets", json={"host": "9.9.9.8"}).json()
+    r = editor.patch(f"/v1/targets/{q['id']}", json={"mode": "fixed"})
+    assert r.status_code == 422 and r.json()["detail"]["field"] == "flows"
+    assert editor.patch(f"/v1/targets/{q['id']}", json={"mode": "fixed", "flows": 4}).json()["flows"] == 4
+    assert editor.patch(f"/v1/targets/{t['id']}", json={"flows": 40}).status_code == 422
+    assert editor.patch(f"/v1/targets/{t['id']}", json={"mode": "quick"}).json()["mode"] == "quick"
