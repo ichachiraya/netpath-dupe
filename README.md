@@ -7,8 +7,9 @@ branches (different flows taking different routers) instead of just
 one flow's serial hop list. Also flags hops whose loss pattern looks
 like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
 
-Phase 1: the `pathprobe` CLI. Phase 2 (in progress): result storage
-(`--db`), `pathprobe-scheduler` and its systemd service (`deploy/`).
+Phase 1: the `pathprobe` CLI. Phase 2 (deployed, one redeploy
+pending): result storage (`--db`), `pathprobe-scheduler` and its
+systemd service (`deploy/`).
 Everything else in the tree (`server/`, `probe/uploader.py`) is a stub
 for later phases -- see the docstring/comments in each for what's planned.
 
@@ -30,15 +31,38 @@ Phase 1 has been run against real networks:
   looks like ICMP rate limiting, not a fixed hole. No run got past
   TTL 8 to the destination, so the SYN-ACK/RST path is untested on Linux.
 
-Phase 2:
+Phase 2 (status as of 2026-11-09; test suite: 109 passed, 14 skipped,
+the skips being the PostgreSQL store tests):
 
-- **Storage** (`--db`, SQLite/PostgreSQL via `probe/storage/`): done,
-  unit tested on SQLite only; not yet tested against a real PostgreSQL.
-- **Scheduler** (`pathprobe-scheduler`): done and unit tested with a
-  fake runner/clock; not yet run against a real network.
-- **systemd service** (`deploy/`, non-root with `CAP_NET_RAW`): written
-  and `systemd-analyze verify`-checked, not yet installed or run on a
-  real host.
+- **Storage** (`--db`, SQLite/PostgreSQL via `probe/storage/`): done and
+  used in production on SQLite. Not yet tested against a real
+  PostgreSQL.
+- **Scheduler** (`pathprobe-scheduler`): done. Run by hand on Linux
+  2026-10-20/21 (19 runs saved to `data/pathprobe.db`), then as the
+  service (below).
+- **systemd service** (`deploy/`): installed with `deploy/install.sh`
+  on host `probe-netpath` on 2026-10-21 and running there as user
+  `pathprobe` with only `CAP_NET_RAW`. It probes 1.1.1.1:443 and
+  8.8.8.8:443 every ~5 min into `/var/lib/pathprobe/pathprobe.db`. It
+  has come back up by itself after reboots (enabled), with 0 restarts.
+  From 2026-10-21 to 2026-11-09 it logged 34 runs: 32 reached the
+  destination (9 hops), so the SYN-ACK path now works on Linux too.
+- **Probe network outage**: the 2 runs that didn't reach the
+  destination (run_id 9-10, 2026-10-21 07:40) happened while the
+  host's own network was down. Each one spammed "MAC address ... not
+  found" and took ~429 s to time out across all TTLs. That led to
+  commit `4390bf7` (`probe_status`, route/ARP pre-check, early stop
+  when hops 1-2 don't reply).
+- **Deployed version is behind `main`**: `/opt/pathprobe` was installed
+  before `4390bf7`, so the running service has no `probe_status` and
+  no network pre-check. To redeploy, re-run `sudo deploy/install.sh`
+  and `sudo systemctl restart pathprobe-scheduler`. Migration 0002 runs
+  automatically.
+
+Next: redeploy and confirm a `local network down` log line by
+unplugging the network; run the store tests against PostgreSQL; then
+Phase 3 (`server/`, ingest/query API) and Phase 4
+(`probe/uploader.py`, HTTPS upload), which are still stubs.
 
 ## Install
 
@@ -269,9 +293,6 @@ Not yet run end to end.
 
 ## Known limitations
 
-- Each TTL waits the full `--timeout` for replies, even after every
-  probe at that TTL has been answered.
-- Ctrl+C may not stop a run immediately.
 - VMware NAT networking breaks traceroute, so run from a bridged
   interface or a real host instead.
 - Some NATs rewrite or zero the IPv4 ID. Hops behind them can't be
