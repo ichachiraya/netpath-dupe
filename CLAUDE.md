@@ -150,6 +150,11 @@ Notes for working on pathprobe. See README.md for usage.
   status `possibly_blocked`). Phase 3 = Fixed flows (`targets.flows`,
   exact count every interval). Full discovery (phase 4) is refused by
   `probe.targets.normalize_mode` until built.
+- **Full discovery (phase 4):** `probe/mda.py` (pure MDA-Lite, tested on
+  the `probe/mda_sim.py` simulator), `tracer.probe_batch` (many
+  (port, TTL) probes per batch, each port once; pure `match_batch`),
+  `probe/discovery.py` `BatchProber` (ports 20000-32767, fixed ISN per
+  flow), entry point `runner.run_discovery`, CLI `pathprobe DST --full`.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.

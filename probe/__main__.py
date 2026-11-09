@@ -39,6 +39,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--quick", action="store_true",
                    help="Quick (adaptive) discovery: 4 flows, 4 more per round while new routers or links "
                         "show up, up to --max-flows, within 60 s (ignores --flows)")
+    p.add_argument("--full", action="store_true",
+                   help="Full discovery (MDA-Lite): hop by hop until it's 95%% sure every path is found; "
+                        "can take minutes; prints routers per TTL and links (not saved)")
     p.add_argument("--max-flows", type=int, default=None,
                    help=f"Flow cap for --quick (default: 16, at most {MAX_SAFE_FLOWS})")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary")
@@ -90,6 +93,37 @@ def _print_text(result: TraceResult) -> None:
         print(f"took {result.duration_s:.1f} s")
 
 
+def _full_discovery(args) -> None:
+    from probe.mda import covering_flows
+    from probe.runner import DiscoveryOptions, run_discovery
+
+    opts = DiscoveryOptions(max_ttl=args.max_ttl, timeout=args.timeout, delay=args.delay, max_pps=args.max_pps)
+    signal.signal(signal.SIGINT, _on_sigint)
+    print(f"full discovery -> {args.dst} port {args.port} (up to {opts.max_probes} probes, "
+          f"{opts.budget_s / 60:.0f} min, {opts.max_pps:g} packets/s)", file=sys.stderr)
+    try:
+        dst_ip, src_ip, res, prober = run_discovery(args.dst, args.port, opts)
+    except ProbeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
+    print(f"pathprobe --full -> {args.dst} ({dst_ip}) port {args.port}, from {src_ip}")
+    for ttl in sorted(res.vertices):
+        ips = sorted(res.vertices[ttl]) or ["* (no reply)"]
+        print(f"  {ttl:>2}  {len(res.vertices[ttl])} router(s): {', '.join(ips)}")
+    print(f"\n{len(res.edges)} links, {res.probes_sent} probes, {res.flows_used} flows, {res.duration_s:.1f} s")
+    print("reached the destination" + (f" at TTL {res.dest_ttl}" if res.dest_ttl else "") if res.reached
+          else "did not reach the destination")
+    if res.stopped_early:
+        print(f"stopped early ({', '.join(res.stopped_early)}): there may be more paths")
+    else:
+        print("complete: 95% sure every path was found")
+    ports = sorted(prober.flow(f).sport for f in covering_flows(res))
+    print(f"source ports covering every link: {', '.join(map(str, ports))}")
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     apply_safety_caps(args)
@@ -105,6 +139,9 @@ def main(argv=None) -> None:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
 
+    if args.full:
+        _full_discovery(args)
+        return
     options = ProbeOptions.from_args(args)
     if args.quick:
         if args.max_flows is not None and not 1 <= args.max_flows <= MAX_SAFE_FLOWS:

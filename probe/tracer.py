@@ -16,10 +16,12 @@ import logging
 import random
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
 
 from scapy.config import conf
 from scapy.layers.l2 import getmacbyip
+from scapy.layers.inet import ICMP, TCP, TCPerror
 from scapy.sendrecv import AsyncSniffer, send
 
 from probe.models import STATUS_NO_REPLY_FROM_FIRST_HOPS, STATUS_OK, FlowResult, HopStats, ProbeReply
@@ -365,6 +367,110 @@ def _probe_one_ttl(
         else:
             replies.append(ProbeReply(ttl=ttl, idx=idx, reply_type="timeout"))
     return replies
+
+
+# --- Batch probing (full discovery, docs/multipath-design.md phase 4b) ------
+#
+# MDA-Lite probes many (flow, TTL) pairs at once, one probe each, instead
+# of one flow through every TTL. Each flow is still one constant 5-tuple
+# with a fixed ISN and base IP ID (same design rule as run_flow); the
+# caller keeps those per flow for the whole discovery. A batch holds each
+# source port at most once, because a destination SYN-ACK / RST doesn't
+# carry our IP ID and can only be matched to "the" pending probe of its
+# port. Replies are matched by port, then by the decoded IP ID.
+
+
+@dataclass(frozen=True)
+class BatchFlow:
+    sport: int
+    isn: int
+    base_id: int
+
+
+def _reply_sport(pkt, dport: int) -> Optional[int]:
+    """Our source port a captured packet refers to, if any."""
+    if TCP in pkt and ICMP not in pkt:
+        return int(pkt[TCP].dport) if int(pkt[TCP].sport) == dport else None
+    if TCPerror in pkt:
+        return int(pkt[TCPerror].sport)
+    return None
+
+
+def match_batch(
+    captured, dst_ip: str, dport: int, flows: Dict[int, BatchFlow],
+    pending: Dict[int, Tuple[int, int, float]],
+) -> Dict[int, ProbeReply]:
+    """Match captured packets to a batch. pending: sport -> (ttl, idx,
+    send time). Returns sport -> the first matching ProbeReply (with
+    rtt_ms). Pure: works on built packets in tests."""
+    out: Dict[int, ProbeReply] = {}
+    for pkt in captured:
+        sport = _reply_sport(pkt, dport)
+        if sport is None or sport not in pending or sport in out or sport not in flows:
+            continue
+        ttl, idx, sent = pending[sport]
+        flow = flows[sport]
+        reply = classify_reply(pkt, dst_ip, sport, dport, flow.isn, flow.base_id, ttl)
+        if reply is None:
+            continue
+        if reply.idx is None:  # destination reply: the one probe of this port
+            reply.idx = idx
+        elif reply.ttl != ttl:
+            continue  # a late answer to an earlier TTL of this flow
+        reply.rtt_ms = (float(pkt.time) - sent) * 1000.0
+        out[sport] = reply
+    return out
+
+
+def probe_batch(
+    dst_ip: str,
+    dport: int,
+    flows: Dict[int, BatchFlow],
+    pairs: List[Tuple[int, int, int]],
+    timeout: float,
+    delay: float,
+    limiter: Optional[DstRateLimiter] = None,
+) -> Dict[Tuple[int, int], ProbeReply]:
+    """Send one SYN per (sport, ttl, idx) in pairs and collect replies.
+    Every sport at most once per call. Returns (sport, ttl) -> ProbeReply
+    for the probes that got one; missing = no reply within `timeout`
+    after the last send. SYN-ACKs are answered with a RST, as in
+    run_flow."""
+    sports = [p[0] for p in pairs]
+    if len(set(sports)) != len(sports):
+        raise ValueError("probe_batch: each source port at most once per batch")
+    bpf_filter = f"icmp or (tcp and host {dst_ip})"
+    captured: list = []
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False)
+    sniffer.start()
+    pending: Dict[int, Tuple[int, int, float]] = {}
+    pacer = _SendPacer(delay)
+    try:
+        time.sleep(0.05)  # give the sniffer a moment to attach
+        for sport, ttl, idx in pairs:
+            flow = flows[sport]
+            pkt = build_probe(dst_ip, dport, sport, ttl, idx, flow.isn, flow.base_id)
+            pacer.wait()
+            (limiter or LIMITER).wait(dst_ip)
+            pending[sport] = (ttl, idx, time.time())
+            send(pkt, verbose=False)
+            _raise_if_stopped()
+
+        def all_answered() -> bool:
+            _raise_if_stopped()
+            return len(match_batch(list(captured), dst_ip, dport, flows, pending)) == len(pending)
+
+        _wait_until(all_answered, timeout)
+    finally:
+        if sniffer.running:
+            sniffer.stop()
+    matched = match_batch(captured, dst_ip, dport, flows, pending)
+    for sport, reply in matched.items():
+        if reply.reply_type == "dest_synack":
+            flow = flows[sport]
+            (limiter or LIMITER).wait(dst_ip)
+            send(build_rst(dst_ip, dport, sport, seq=(flow.isn + 1) & 0xFFFFFFFF, ack=0), verbose=False)
+    return {(sport, pending[sport][0]): reply for sport, reply in matched.items()}
 
 
 def run_flow(

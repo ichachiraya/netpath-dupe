@@ -470,3 +470,38 @@ def test_dst_rate_limiter_spaces_packets_per_destination():
     assert fc.now == pytest.approx(1.35)
     with pytest.raises(ValueError):
         lim.set_rate(0)
+
+
+# --- batch probing (full discovery) ------------------------------------------
+
+def _hop_reply_for(sport, hop_ip, base_id, ttl, idx, isn, t):
+    pkt = (IP(src=hop_ip, dst="10.0.0.99") / ICMP(type=11, code=0)
+           / IPerror(src="10.0.0.99", dst=DST_IP, id=encode_ip_id(base_id, ttl, idx))
+           / TCPerror(sport=sport, dport=DPORT, seq=isn))
+    pkt.time = t
+    return pkt
+
+
+def test_match_batch_matches_by_port_then_ip_id():
+    rng = random.Random(5)
+    flows = {sp: tracer.BatchFlow(sp, new_isn(rng), new_base_ip_id(rng)) for sp in (20001, 20002, 20003)}
+    pending = {20001: (3, 0, 100.0), 20002: (3, 0, 100.1), 20003: (5, 1, 100.2)}
+    f1, f2, f3 = flows[20001], flows[20002], flows[20003]
+    synack = IP(src=DST_IP, dst="10.0.0.99") / TCP(sport=DPORT, dport=20003, flags="SA", ack=(f3.isn + 1) & 0xFFFFFFFF)
+    synack.time = 100.25
+    captured = [
+        _hop_reply_for(20001, "10.0.3.1", f1.base_id, 3, 0, f1.isn, 100.01),
+        _hop_reply_for(20002, "10.0.2.9", f2.base_id, 2, 0, f2.isn, 100.11),   # late, earlier TTL: ignored
+        _hop_reply_for(20002, "10.0.3.2", f2.base_id, 3, 0, f2.isn + 1, 100.12),  # wrong ISN: ignored
+        synack,
+        _hop_reply_for(20009, "10.0.3.3", f1.base_id, 3, 0, f1.isn, 100.13),   # not ours
+    ]
+    got = tracer.match_batch(captured, DST_IP, DPORT, flows, pending)
+    assert sorted(got) == [20001, 20003]
+    assert got[20001].responder_ip == "10.0.3.1" and got[20001].rtt_ms == pytest.approx(10.0)
+    assert got[20003].reply_type == "dest_synack" and (got[20003].ttl, got[20003].idx) == (5, 1)
+
+
+def test_probe_batch_refuses_a_port_twice():
+    with pytest.raises(ValueError):
+        tracer.probe_batch(DST_IP, DPORT, {}, [(20001, 3, 0), (20001, 4, 0)], 1.0, 0.0)

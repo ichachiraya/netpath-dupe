@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do), 4a built. Each later phase
+Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a and 4b built. 4b's real-path test (`sudo .venv/bin/pathprobe 8.8.8.8 --full`) is pending before 4c. Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -163,7 +163,7 @@ from the last runs after a restart. Built in phase 2.
 | 3 | Fixed flows: flows field + hint. Schema already there from phase 2. | **built 2026-11-09** | approved |
 | — | **Demo of phases 0-3.** | | demo |
 | 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | **built 2026-11-09** | approved |
-| 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | 2-3 days | approval |
+| 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | **built 2026-11-09**; real-path test by the user pending | approved |
 | 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | 4-5 days | approval |
 | 4d | Full-MDA fallback where MDA-Lite's assumptions fail. | 2-3 days | approval |
 | later | ASN per hop (IP → ASN, offline file, as in `server/README.md` TODO) in graph and hover; before/after comparison of two runs. Use case: verifying BGP changes (local-pref, MED, prepend). | | approval |
@@ -259,6 +259,24 @@ results from the first minutes.
   Assumes balancers split evenly and paths don't cross-link; checks
   both. Here, a failed check means "stopped early — there may be more
   paths" until 4d adds the full-MDA fallback.
+
+## 4b as built
+
+- `tracer.probe_batch`: one SYN per (source port, TTL, idx), each port at
+  most once per batch (a destination SYN-ACK/RST can only be matched to
+  the single pending probe of its port), one sniffer for the batch, wait
+  until all answered or `timeout` after the last send, RST after a
+  SYN-ACK, every packet through the per-destination rate limiter.
+  Matching is the pure `tracer.match_batch` (port, then decoded IP ID;
+  late answers to an earlier TTL are ignored).
+- `probe/discovery.py` `BatchProber`: MDA-Lite's flow numbers become
+  ports in 20000-32767, each with a fixed ISN and base IP ID for the
+  whole discovery; a resend of the same (flow, TTL) uses the next probe
+  index; RTTs and reply types are kept for the stored result (4c).
+- `runner.run_discovery` is the entry point (resolve, route refresh,
+  local network check, rate limit), `pathprobe DST --full` prints
+  routers per TTL, links, probes, time, "complete" or "stopped early",
+  and the source ports that cover every link. Not saved yet (4c).
 
 ## Risks
 

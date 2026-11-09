@@ -285,6 +285,49 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
     return result
 
 
+@dataclass
+class DiscoveryOptions:
+    """Caps for a full discovery (docs/multipath-design.md, phase 4)."""
+    max_ttl: int = 30
+    timeout: float = 1.0
+    delay: float = 0.05
+    max_pps: float = DEFAULT_MAX_PPS
+    max_probes: int = 5000
+    max_probes_per_hop: int = 400
+    budget_s: float = 1200.0
+
+
+def run_discovery(dst: str, port: int, options: DiscoveryOptions, sport_start: Optional[int] = None):
+    """Full discovery (MDA-Lite) of dst:port on the real network.
+
+    Returns (dst_ip, src_ip, DiscoveryResult, BatchProber), or raises
+    ProbeError if dst doesn't resolve or the local network can't reach
+    it (nothing is probed then). Needs raw sockets, like run_once; this
+    and run_once are the only code that probes (CLAUDE.md "one probe
+    path": discovery has its own result type, so its own entry point).
+    """
+    from probe.discovery import BatchProber
+    from probe.mda import mda_lite
+
+    try:
+        dst_ip = socket.gethostbyname(dst)
+    except socket.gaierror as exc:
+        raise ProbeError(f"could not resolve {dst!r}: {exc}") from exc
+    tracer.refresh_routes()
+    down = tracer.local_network_error(dst_ip)
+    if down is not None:
+        raise ProbeError(f"local network down: {down}")
+    try:
+        src_ip = _local_src_ip(dst_ip, port)
+    except OSError as exc:
+        raise ProbeError(f"no route to {dst_ip}: {exc}") from exc
+    tracer.LIMITER.set_rate(options.max_pps)
+    prober = BatchProber(dst_ip, port, timeout=options.timeout, delay=options.delay, sport_start=sport_start)
+    result = mda_lite(prober, dst_ip, max_ttl=options.max_ttl, max_probes=options.max_probes,
+                      max_probes_per_hop=options.max_probes_per_hop, budget_s=options.budget_s)
+    return dst_ip, src_ip, result, prober
+
+
 def _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason) -> TraceResult:
     return TraceResult(
         mode="quick" if options.adaptive else "fixed",
