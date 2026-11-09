@@ -23,6 +23,7 @@ from probe.runner import (
     apply_safety_caps,
     require_raw_sockets,
     run_once,
+    sport_range_conflict,
 )
 from probe.storage import StorageError, open_store
 
@@ -35,6 +36,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("dst", help="Destination hostname or IP")
     p.add_argument("--port", type=int, default=443, help="Destination TCP port (default: 443)")
     add_probe_options(p)
+    p.add_argument("--quick", action="store_true",
+                   help="Quick (adaptive) discovery: 4 flows, 4 more per round while new routers or links "
+                        "show up, up to --max-flows, within 60 s (ignores --flows)")
+    p.add_argument("--max-flows", type=int, default=None,
+                   help=f"Flow cap for --quick (default: 16, at most {MAX_SAFE_FLOWS})")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary")
     p.add_argument(
         "--db",
@@ -46,7 +52,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--sport-base",
         type=int,
         default=None,
-        help="First source port to use; flow N uses sport_base+N (default: random ephemeral port)",
+        help="First source port to use; flow N uses sport_base+N (default: random, 10000-19999)",
     )
     p.add_argument(
         "--i-know-what-im-doing",
@@ -78,6 +84,10 @@ def _print_text(result: TraceResult) -> None:
             flag = "  [likely rate-limited, not real loss]" if hop.likely_rate_limited else ""
             print(f"  {hop.ttl:>2}  {ip:<16}  rtt={rtt:<9}  loss={hop.loss_pct:>5.1f}%{flag}")
     print(f"\ngraph: {len(result.graph.nodes)} nodes, {len(result.graph.edges)} edges")
+    if result.stop_reason:
+        print(f"quick: {len(result.flows)} flows, stopped: {result.stop_reason.replace('_', ' ')}")
+    if result.duration_s is not None:
+        print(f"took {result.duration_s:.1f} s")
 
 
 def main(argv=None) -> None:
@@ -95,9 +105,19 @@ def main(argv=None) -> None:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
 
+    options = ProbeOptions.from_args(args)
+    if args.quick:
+        if args.max_flows is not None and not 1 <= args.max_flows <= MAX_SAFE_FLOWS:
+            print(f"error: --max-flows must be 1-{MAX_SAFE_FLOWS}", file=sys.stderr)
+            sys.exit(1)
+        options = ProbeOptions.quick(options, args.max_flows)
+    conflict = sport_range_conflict()
+    if conflict and args.sport_base is None:
+        print(f"warning: {conflict}", file=sys.stderr)
+
     signal.signal(signal.SIGINT, _on_sigint)
     try:
-        result = run_once(args.dst, args.port, ProbeOptions.from_args(args), sport_base=args.sport_base)
+        result = run_once(args.dst, args.port, options, sport_base=args.sport_base)
     except ProbeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)

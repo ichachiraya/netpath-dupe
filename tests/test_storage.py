@@ -237,3 +237,115 @@ def test_redact_removes_url_and_password():
     url = "postgresql://user:s3cret@db.example/pathprobe"
     msg = _redact(f"could not parse {url!r}; auth failed for password s3cret", url)
     assert "s3cret" not in msg and "<database url>" in msg
+
+
+def test_check_schema(db_url):
+    from probe.storage import check_schema, migrations
+
+    store = open_store(db_url)
+    try:
+        check_schema(store)  # freshly migrated: fine
+        migrations.downgrade(store.engine, "-1")
+        with pytest.raises(StorageError, match="older than this pathprobe"):
+            check_schema(store)
+    finally:
+        store.close()
+
+
+# ---------------- targets ----------------
+
+def test_targets_add_list_update(store):
+    from probe.storage import DuplicateTargetError
+
+    assert store.list_targets() == []
+    a = store.add_target("8.8.8.8", 443, name="Google DNS")
+    b = store.add_target("vpn.example.com", 443, interval_s=120)
+    assert (a["host"], a["port"], a["name"], a["enabled"], a["interval_s"]) == ("8.8.8.8", 443, "Google DNS", True, None)
+    assert datetime.datetime.fromisoformat(a["created_at"]).utcoffset() == datetime.timedelta(0)
+    assert [t["id"] for t in store.list_targets()] == [a["id"], b["id"]]
+
+    with pytest.raises(DuplicateTargetError, match="8.8.8.8:443"):
+        store.add_target("8.8.8.8", 443)
+    store.add_target("8.8.8.8", 53)  # same host, other port: fine
+
+    off = store.update_target(b["id"], enabled=False)
+    assert off["enabled"] is False and off["interval_s"] == 120
+    assert [t["id"] for t in store.list_targets(enabled_only=True)] == [a["id"], a["id"] + 2]
+
+    moved = store.update_target(a["id"], host="9.9.9.9", name=None, interval_s=600)
+    assert (moved["host"], moved["name"], moved["interval_s"]) == ("9.9.9.9", None, 600)
+    with pytest.raises(DuplicateTargetError):
+        store.update_target(moved["id"], host="8.8.8.8", port=53)
+    with pytest.raises(KeyError):
+        store.update_target(9999, enabled=True)
+    with pytest.raises(ValueError, match="unknown target field"):
+        store.update_target(a["id"], colour="red")
+
+
+def test_list_runs_by_dst_input_and_port(store):
+    store.save_result(_result(ts="2026-10-20T10:00:00+00:00"))
+    other = _result(ts="2026-10-20T10:05:00+00:00")
+    other.dst_input, other.port = "other.test", 80
+    store.save_result(other)
+    assert [r["dst_input"] for r in store.list_runs(dst_input="example.test")] == ["example.test"]
+    assert [r["port"] for r in store.list_runs(port=80)] == [80]
+    assert store.list_runs(dst_input="example.test", port=80) == []
+
+
+def test_delete_target_keeps_runs_and_delete_runs_removes_them(store):
+    t = store.add_target("example.test", 443)
+    other = store.save_result(_result(ts="2026-10-20T10:00:00+00:00"))
+    store.save_result(_result(ts="2026-10-20T10:05:00+00:00"))
+    keep = _result(ts="2026-10-20T10:10:00+00:00")
+    keep.port = 80
+    keep_id = store.save_result(keep)
+
+    assert store.delete_target(t["id"])["host"] == "example.test"
+    assert store.list_targets() == []
+    with pytest.raises(KeyError):
+        store.delete_target(t["id"])
+    assert len(store.list_runs(dst_input="example.test", port=443)) == 2
+
+    assert store.delete_runs("example.test", 443) == 2
+    assert store.list_runs(dst_input="example.test", port=443) == []
+    with pytest.raises(KeyError):
+        store.get_run(other)
+    # Same host on another port, and its hops, are untouched.
+    assert len(store.get_run(keep_id)["hops"]) == 6
+    assert store.delete_runs("example.test", 443) == 0
+
+
+def test_prune_runs_thins_old_runs_and_deletes_very_old(store):
+    def save(ts, reached=True, status="ok", dst_input="example.test"):
+        r = _result(ts=ts, reached=reached)
+        r.probe_status = status
+        r.dst_input = dst_input
+        return store.save_result(r)
+
+    very_old = save("2026-07-01T10:00:00+00:00")
+    a1 = save("2026-10-01T10:00:00+00:00")              # first of the hour: kept
+    a2 = save("2026-10-01T10:05:00+00:00")              # same hour: thinned
+    a3 = save("2026-10-01T10:10:00+00:00", reached=False)  # notable: kept
+    a4 = save("2026-10-01T10:15:00+00:00", status="possibly_blocked")  # notable: kept
+    b1 = save("2026-10-01T10:20:00+00:00", dst_input="other.test")    # other target: own hour
+    c1 = save("2026-10-01T11:00:00+00:00")              # next hour: kept
+    c2 = save("2026-10-01T11:30:00+00:00")              # thinned
+    recent = [save("2026-11-08T10:00:00+00:00"), save("2026-11-08T10:05:00+00:00")]  # full detail
+
+    utc = datetime.datetime(2026, 11, 9, 12, tzinfo=datetime.timezone.utc)
+    out = store.prune_runs(utc - datetime.timedelta(days=7), utc - datetime.timedelta(days=90), batch=2)
+    assert out == {"deleted": 1, "thinned": 2}
+    left = {r["id"] for r in store.list_runs(limit=100)}
+    assert left == {a1, a3, a4, b1, c1, *recent}
+    assert very_old not in left and a2 not in left and c2 not in left
+    with pytest.raises(KeyError):
+        store.get_run(a2)
+    # Idempotent.
+    assert store.prune_runs(utc - datetime.timedelta(days=7), utc - datetime.timedelta(days=90)) == {"deleted": 0, "thinned": 0}
+
+
+def test_targets_store_mode_fields(store):
+    t = store.add_target("example.test", 443)
+    assert (t["mode"], t["max_flows"], t["flows"]) == ("quick", None, None)
+    t = store.update_target(t["id"], max_flows=8)
+    assert t["max_flows"] == 8

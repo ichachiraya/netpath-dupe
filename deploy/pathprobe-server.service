@@ -1,0 +1,51 @@
+# pathprobe-server (UI + API) as a hardened systemd service.
+#
+# Installed by deploy/install.sh to /etc/systemd/system/ (not enabled).
+# Runs as the same `pathprobe` user as the scheduler, because both write
+# the SQLite DB in /var/lib/pathprobe (results / target edits). Needs no
+# capabilities at all. Settings: /etc/pathprobe/pathprobe.env.
+#
+# THERE IS NO LOGIN. PATHPROBE_SERVER_HOST must be an address only
+# trusted people can reach (e.g. a host-only / management network),
+# never 0.0.0.0 on a machine with a public interface. Drop
+# --allow-edits from PATHPROBE_SERVER_ARGS for a read-only UI.
+
+[Unit]
+Description=pathprobe server (web UI and API)
+Documentation=file:///opt/pathprobe/server/README.md
+After=network-online.target pathprobe-scheduler.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pathprobe
+Group=pathprobe
+EnvironmentFile=/etc/pathprobe/pathprobe.env
+# The scheduler upgrades the schema on start; the server only checks it.
+ExecStart=/opt/pathprobe/.venv/bin/pathprobe-server \
+    --host ${PATHPROBE_SERVER_HOST} \
+    --port ${PATHPROBE_SERVER_PORT} \
+    --default-interval ${PATHPROBE_INTERVAL} \
+    $PATHPROBE_SERVER_ARGS
+Restart=on-failure
+RestartSec=10
+
+StateDirectory=pathprobe
+StateDirectoryMode=0750
+StandardOutput=journal
+StandardError=journal
+
+# No privileges at all.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

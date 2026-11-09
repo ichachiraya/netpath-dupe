@@ -11,12 +11,18 @@ from __future__ import annotations
 
 import random
 import time
-from typing import List, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 from probe.models import FlowResult, GraphEdge, GraphNode, PathGraph
 from probe.tracer import run_flow
 
 SOURCE_NODE_ID = "src"
+
+# Why a Quick run stopped adding flows (TraceResult.stop_reason).
+STOP_NOTHING_NEW = "nothing_new"            # a round found no new router or link
+STOP_FLOW_CAP = "flow_cap"                  # max_flows reached
+STOP_TIME_BUDGET = "time_budget"            # budget_s used up
+STOP_DEST_SILENT = "destination_not_answering"  # no flow of the last round reached it
 
 
 def run_multipath(
@@ -50,6 +56,83 @@ def run_multipath(
             time.sleep(delay)  # be polite to the path between flows too
     graph = build_graph(results)
     return results, graph
+
+
+def answering_keys(flow: FlowResult) -> Set[tuple]:
+    """What a flow shows about the path, for Quick's "anything new?":
+    every router that answered, and every link between two consecutive
+    hops that both answered (the probe itself counts as answering).
+    Silent hops count for nothing: they are one node per flow, so they
+    would look new every time."""
+    keys: Set[tuple] = set()
+    prev: Optional[str] = SOURCE_NODE_ID
+    for hop in flow.hops:
+        ip = hop.responder_ip
+        if ip:
+            keys.add(("node", ip))
+            if prev is not None:
+                keys.add(("edge", prev, ip))
+        prev = ip
+    return keys
+
+
+def run_quick(
+    dst_ip: str,
+    dport: int,
+    probes_per_hop: int,
+    max_ttl: int,
+    timeout: float,
+    delay: float,
+    sport_base: int,
+    first: int = 4,
+    step: int = 4,
+    max_flows: int = 16,
+    budget_s: float = 60.0,
+    trace_flow: Callable[..., FlowResult] = run_flow,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Tuple[List[FlowResult], PathGraph, str]:
+    """Quick (adaptive) discovery, docs/multipath-design.md: trace `first`
+    flows, then `step` more per round while the last round found a new
+    answering router or link. Stops at max_flows, when budget_s is used
+    up (checked before every flow, the first always runs), or when no
+    flow of a round reached the destination (it's down or blocked: more
+    flows only cost time). Flows use sport_base, sport_base+1, ...;
+    reserve max_flows ports. Returns (flows, graph, stop_reason)."""
+    rng = random.Random()
+    start = clock()
+    results: List[FlowResult] = []
+    known: Set[tuple] = set()
+    size = first
+    while True:
+        found_new = reached = False
+        for _ in range(size):
+            if len(results) >= max_flows:
+                break
+            if results and clock() - start >= budget_s:
+                return results, build_graph(results), STOP_TIME_BUDGET
+            if results:
+                sleep(delay)  # be polite to the path between flows too
+            flow = trace_flow(
+                dst_ip=dst_ip, dport=dport, sport=sport_base + len(results), max_ttl=max_ttl,
+                probes_per_hop=probes_per_hop, timeout=timeout, delay=delay, rng=rng,
+            )
+            results.append(flow)
+            keys = answering_keys(flow)
+            if keys - known:
+                found_new = True
+                known |= keys
+            reached = reached or flow.reached_destination
+        if not reached:
+            reason = STOP_DEST_SILENT
+        elif len(results) >= max_flows:
+            reason = STOP_FLOW_CAP
+        elif not found_new:
+            reason = STOP_NOTHING_NEW
+        else:
+            size = step
+            continue
+        return results, build_graph(results), reason
 
 
 def _hop_node_id(hop, sport: int) -> str:

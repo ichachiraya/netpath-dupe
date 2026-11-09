@@ -404,7 +404,7 @@ def _fake_probing(monkeypatch, answering_ttls, probes_per_hop=3):
     and every other TTL time out; returns the list of TTLs probed."""
     probed = []
 
-    def fake_probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, n, timeout, pacer):
+    def fake_probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, n, timeout, pacer, limiter=None):
         probed.append(ttl)
         if ttl in answering_ttls:
             return [ProbeReply(ttl=ttl, idx=i, reply_type="hop", responder_ip=f"10.0.0.{ttl}", rtt_ms=1.0)
@@ -450,3 +450,23 @@ def test_run_flow_max_ttl_1_silent_is_plain_timeout(monkeypatch):
     flow = _flow(max_ttl=1)
     assert probed == [1]
     assert flow.status == STATUS_OK
+
+
+def test_dst_rate_limiter_spaces_packets_per_destination():
+    fc = FakeClock()
+    lim = tracer.DstRateLimiter(20.0, clock=fc.clock, sleep=fc.sleep)
+    for _ in range(3):
+        lim.wait("192.0.2.1")
+    assert fc.now == pytest.approx(0.10)  # 20 pps = one per 50 ms
+    lim.wait("192.0.2.2")  # another destination has its own budget
+    assert fc.now == pytest.approx(0.10)
+    fc.now += 1.0
+    lim.wait("192.0.2.1")  # idle long enough: no wait
+    assert fc.now == pytest.approx(1.10)
+    lim.set_rate(5.0)
+    lim.wait("192.0.2.1")
+    assert fc.now == pytest.approx(1.15)  # the gap set before set_rate still applies once
+    lim.wait("192.0.2.1")
+    assert fc.now == pytest.approx(1.35)
+    with pytest.raises(ValueError):
+        lim.set_rate(0)

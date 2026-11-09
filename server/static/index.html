@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>cute-netpath</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Atkinson+Hyperlegible:wght@400;700&family=Shantell+Sans:wght@600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><svg id="logo" viewBox="0 0 40 40" aria-hidden="true"></svg>cute-netpath</div>
+    <nav class="tabs" aria-label="Pages">
+      <a href="#runs" class="tab" id="tab-runs">Runs</a>
+      <a href="#targets" class="tab" id="tab-targets">Targets</a>
+    </nav>
+    <div class="field" id="target-field" hidden>
+      <label for="target">Target</label>
+      <select id="target"></select>
+      <span id="del-runs" class="del-runs" hidden></span>
+    </div>
+    <div class="meta" id="meta"></div>
+  </div>
+
+  <div id="view-runs" class="view">
+  <div id="state-box"></div>
+
+  <div id="app" hidden>
+      <div class="card timeline">
+        <div class="timeline-head">
+          <span id="tl-head"></span>
+          <span id="tl-count"></span>
+        </div>
+        <div class="scroll"><svg id="timeline" viewBox="0 0 900 66" role="group" aria-label="Recent runs"></svg></div>
+      </div>
+
+      <div class="card summary" id="summary"></div>
+
+      <div class="card path-card">
+        <div class="path-head">
+          <h2>Path</h2>
+          <a class="howto" href="#guide" id="howto">How to read this</a>
+          <div class="flows" id="flows"></div>
+        </div>
+        <div id="path-body"></div>
+      </div>
+
+      <div class="lower" id="lower">
+        <div class="card panel">
+          <h2>Hops</h2>
+          <div class="scroll"><table id="hops"></table></div>
+        </div>
+        <div class="card panel">
+          <h2>Details</h2>
+          <div class="details" id="details"></div>
+        </div>
+      </div>
+
+      <details class="card guide" id="guide" open>
+        <summary>How to read the path</summary>
+        <div class="guide-body" id="guide-body"></div>
+      </details>
+    </div>
+  </div>
+
+  <div id="view-targets" class="view" hidden>
+  <div class="card load" id="load"></div>
+
+  <div class="t-layout">
+    <div class="card panel">
+      <div class="panel-head">
+        <h2>Targets</h2>
+        <span class="hint-s" id="count"></span>
+      </div>
+      <p class="ok-msg" id="t-msg" role="status"></p>
+      <div class="scroll"><table id="tbl"></table></div>
+      <h3 class="sub-h" id="off-h">Turned off <span>(runs are kept and still viewable)</span></h3>
+      <div class="scroll"><table id="tbl-off"></table></div>
+    </div>
+
+    <div class="card panel form-card" id="form-card">
+      <h2 id="form-title">Add target</h2>
+      <p class="readonly" id="ro-note" hidden>Editing is off. Start <code>pathprobe-server --allow-edits</code> to add or change targets.</p>
+      <form id="form" novalidate>
+        <div class="f">
+          <label for="f-host">Host</label>
+          <input id="f-host" autocomplete="off" spellcheck="false" placeholder="IP or hostname, e.g. 9.9.9.9">
+          <div class="msg" id="m-host"></div>
+        </div>
+        <div class="f-row">
+          <div class="f">
+            <label for="f-port">Port</label>
+            <input id="f-port" inputmode="numeric" value="443">
+            <div class="msg" id="m-port"></div>
+          </div>
+          <div class="f">
+            <label for="f-int">Every</label>
+            <select id="f-int">
+              <option value="">5 min (default)</option>
+              <option value="60">1 min</option>
+              <option value="120">2 min</option>
+              <option value="600">10 min</option>
+              <option value="900">15 min</option>
+              <option value="1800">30 min</option>
+              <option value="3600">1 hour</option>
+            </select>
+          </div>
+        </div>
+        <div class="f">
+          <label for="f-name">Name <span>(optional)</span></label>
+          <input id="f-name" autocomplete="off" placeholder="e.g. Quad9 DNS">
+        </div>
+        <fieldset class="f modes" id="f-modes">
+          <legend>Path discovery</legend>
+          <label class="mode"><input type="radio" name="mode" value="quick" checked>
+            <span><b>Quick</b> <span class="tag">default</span><br>
+            <span class="f-help">Starts with 4 flows and adds 4 more while new routers or links show up, up to
+            <select id="f-cap" aria-label="Flow cap"><option value="">16</option><option value="12">12</option><option value="8">8</option></select>
+            flows, about a minute at most. Every interval.</span></span></label>
+          <label class="mode"><input type="radio" name="mode" value="fixed">
+            <span><b>Fixed flows</b> <span class="tag soon" data-mode="fixed">coming next</span><br>
+            <span class="f-help">Exactly the number of flows you set, every interval. Flows aren't paths: 4 paths need about 16 flows.</span></span></label>
+          <label class="mode"><input type="radio" name="mode" value="full">
+            <span><b>Full discovery</b> <span class="tag soon" data-mode="full">coming later</span><br>
+            <span class="f-help">Probes hop by hop until it's 95% sure every path is found; on demand or daily, then normal runs reuse its ports.</span></span></label>
+          <div class="msg" id="m-mode"></div>
+        </fieldset>
+        <div class="f-help" id="f-help">A hostname is looked up again on every run; each run records the IP it actually reached.</div>
+        <div class="actions">
+          <button type="submit" class="btn primary" id="f-submit">Add target</button>
+          <button type="button" class="btn" id="f-cancel" hidden>Cancel</button>
+        </div>
+        <div class="ok-msg" id="f-ok" role="status"></div>
+      </form>
+    </div>
+  </div>
+  </div>
+</div>
+<script src="draw.js"></script>
+<script src="app.js"></script>
+<script src="targets.js"></script>
+</body>
+</html>

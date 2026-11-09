@@ -21,6 +21,18 @@ STATUS_LOCAL_NETWORK_DOWN = "local_network_down"
 # TTL 1 and TTL 2 both got no reply at all, so the flow was stopped
 # early. On a run: every flow ended this way.
 STATUS_NO_REPLY_FROM_FIRST_HOPS = "no_reply_from_first_hops"
+# Set by the scheduler (probe/blocking.py): the destination used to
+# answer, the routers right before it still do, but no flow reached it
+# this time. Blocked, or the service is down; the probe can't tell.
+STATUS_POSSIBLY_BLOCKED = "possibly_blocked"
+
+# FlowResult.kind: how the flow's source port was chosen. Only random
+# flows are a fair sample of how routers split traffic, so only they
+# count for transit likelihood (docs/multipath-design.md). Pinned ports
+# come from a full discovery (not built yet). Results saved before this
+# field existed are all random.
+FLOW_KIND_RANDOM = "random"
+FLOW_KIND_PINNED = "pinned"
 
 
 @dataclass
@@ -81,6 +93,8 @@ class FlowResult:
     dest_reply_type: Optional[str] = None
     # STATUS_OK, or STATUS_NO_REPLY_FROM_FIRST_HOPS if stopped early.
     status: str = STATUS_OK
+    # FLOW_KIND_RANDOM or FLOW_KIND_PINNED.
+    kind: str = FLOW_KIND_RANDOM
 
 
 @dataclass
@@ -131,6 +145,16 @@ class TraceResult:
     # when it isn't STATUS_OK.
     probe_status: str = STATUS_OK
     probe_status_reason: Optional[str] = None
+    # "quick" (adaptive) or "fixed" (a set number of flows); None for
+    # results from before modes existed (they are fixed).
+    mode: Optional[str] = None
+    # Quick only: why it stopped adding flows (multipath.STOP_*).
+    stop_reason: Optional[str] = None
+    # Wall time of the run in seconds (the UI's busy estimate uses it).
+    duration_s: Optional[float] = None
+    # True if the scheduler ran it with fewer flows because the target
+    # looked blocked (docs/multipath-design.md, decision 6).
+    backed_off: bool = False
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

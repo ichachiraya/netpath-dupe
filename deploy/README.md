@@ -18,6 +18,15 @@ probe host.
 - `rsync` is used to copy the repo if present (falls back to `tar`,
   which doesn't remove files deleted from the repo).
 
+## Source IP
+
+Give the probe a dedicated IP address, not a NAT address it shares
+with users or servers. A target or a provider on the path may rate
+limit or block traffic that looks like repeated SYNs; with a dedicated
+IP only the probe is affected, never real users. If you can, set
+reverse DNS for that IP to a name that says it's a monitoring probe
+and points to a contact. See `docs/multipath-design.md`.
+
 ## Install / upgrade
 
 ```sh
@@ -39,6 +48,16 @@ sudo systemctl enable --now pathprobe-scheduler
 
 To upgrade: pull, re-run `sudo deploy/install.sh`, then
 `sudo systemctl restart pathprobe-scheduler`.
+
+Targets live in the database. `PATHPROBE_TARGETS` only fills an empty
+targets table on the scheduler's first start; after that, manage
+targets in the web UI (`pathprobe-server.service`, settings
+`PATHPROBE_SERVER_*`; there is no login, so bind it to a trusted
+address only):
+
+```sh
+sudo systemctl enable --now pathprobe-server
+```
 
 - install.sh copies the **working tree**, not a commit. It prints the
   commit it's installing from and a warning listing any uncommitted

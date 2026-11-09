@@ -9,12 +9,14 @@ and safety-cap helpers here do not.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import random
 import socket
 import sys
+import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 from probe import tracer
 from probe.models import (
@@ -24,17 +26,26 @@ from probe.models import (
     PathGraph,
     TraceResult,
 )
-from probe.multipath import run_multipath
+from probe.multipath import run_multipath, run_quick
 from probe.packets import MAX_PROBE_IDX
 
 # Rate-safety caps (see README "safety" section). --i-know-what-im-doing
 # bypasses them for people who understand the blast radius of a wider scan.
 MAX_SAFE_FLOWS = 16
 MAX_SAFE_PROBES_PER_HOP = 10
+# Packets per second to one destination IP (tracer.DstRateLimiter).
+DEFAULT_MAX_PPS = tracer.DEFAULT_MAX_PPS
+MAX_SAFE_PPS = 50.0
 
-# Random source port bases are drawn from this range.
-SPORT_BASE_MIN = 20000
-SPORT_BASE_MAX = 60000
+# Random source ports (Quick and Fixed, the CLI and the scheduler) come
+# from this range, outside the OS ephemeral range (Linux default
+# 32768-60999) so they can't collide with the probe host's own
+# connections. 20000-32767 is kept for the full-discovery worker
+# (docs/multipath-design.md, decision 1). A run uses base..base+flows-1.
+SPORT_RANGE = (10000, 19999)
+SPORT_BASE_MIN = SPORT_RANGE[0]
+SPORT_BASE_MAX = SPORT_RANGE[1] - MAX_SAFE_FLOWS + 1
+EPHEMERAL_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 
 
 class ProbeError(Exception):
@@ -43,11 +54,24 @@ class ProbeError(Exception):
 
 @dataclass
 class ProbeOptions:
+    # Fixed: exactly this many flows. Quick (adaptive=True): the first
+    # round's size; then `step` more per round while new routers or
+    # links show up, up to max_flows, within budget_s (multipath.run_quick).
     flows: int = 3
     probes_per_hop: int = 3
     max_ttl: int = 30
     timeout: float = 1.0
     delay: float = 0.05
+    adaptive: bool = False
+    step: int = 4
+    max_flows: int = 16
+    budget_s: float = 60.0
+    max_pps: float = DEFAULT_MAX_PPS
+
+    @property
+    def ports_needed(self) -> int:
+        """Source ports one run may use (sport_base .. +n-1)."""
+        return max(self.flows, self.max_flows) if self.adaptive else self.flows
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "ProbeOptions":
@@ -57,7 +81,17 @@ class ProbeOptions:
             max_ttl=args.max_ttl,
             timeout=args.timeout,
             delay=args.delay,
+            max_pps=args.max_pps,
         )
+
+    @classmethod
+    def quick(cls, base: "ProbeOptions", max_flows: Optional[int] = None) -> "ProbeOptions":
+        """Quick (adaptive) options on top of base's probe settings."""
+        from probe.targets import DEFAULT_MAX_FLOWS, QUICK_BUDGET_S, QUICK_FIRST, QUICK_STEP
+
+        cap = max_flows or DEFAULT_MAX_FLOWS
+        return dataclasses.replace(base, adaptive=True, flows=min(QUICK_FIRST, cap), step=QUICK_STEP,
+                                   max_flows=cap, budget_s=QUICK_BUDGET_S)
 
 
 def add_probe_options(p: argparse.ArgumentParser) -> None:
@@ -68,6 +102,9 @@ def add_probe_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-ttl", type=int, default=d.max_ttl, help=f"Maximum TTL to probe (default: {d.max_ttl})")
     p.add_argument("--timeout", type=float, default=d.timeout, help=f"Seconds to wait for replies per hop (default: {d.timeout})")
     p.add_argument("--delay", type=float, default=d.delay, help=f"Minimum seconds between probe sends, across TTLs too (default: {d.delay})")
+    p.add_argument("--max-pps", type=float, default=d.max_pps,
+                   help=f"At most this many packets per second to one destination IP, all flows and runs "
+                        f"together (default: {d.max_pps:.0f}, above {MAX_SAFE_PPS:.0f} needs --i-know-what-im-doing)")
 
 
 def apply_safety_caps(args: argparse.Namespace) -> None:
@@ -76,8 +113,15 @@ def apply_safety_caps(args: argparse.Namespace) -> None:
     if args.probes_per_hop > MAX_PROBE_IDX + 1:
         print(f"error: --probes-per-hop cannot exceed {MAX_PROBE_IDX + 1}", file=sys.stderr)
         sys.exit(1)
+    if args.max_pps <= 0:
+        print("error: --max-pps must be positive", file=sys.stderr)
+        sys.exit(1)
     if args.i_know_what_im_doing:
         return
+    if args.max_pps > MAX_SAFE_PPS:
+        print(f"warning: --max-pps {args.max_pps:g} capped to {MAX_SAFE_PPS:g} (use --i-know-what-im-doing to override)",
+              file=sys.stderr)
+        args.max_pps = MAX_SAFE_PPS
     if args.flows > MAX_SAFE_FLOWS:
         print(
             f"warning: --flows {args.flows} capped to {MAX_SAFE_FLOWS} (use --i-know-what-im-doing to override)",
@@ -136,8 +180,28 @@ def require_raw_sockets(prog: str = "pathprobe") -> None:
     sys.exit(1)
 
 
-def random_sport_base(rng: Optional[random.Random] = None) -> int:
-    return (rng or random).randint(SPORT_BASE_MIN, SPORT_BASE_MAX)
+def random_sport_base(rng: Optional[random.Random] = None, ports: int = MAX_SAFE_FLOWS) -> int:
+    """A base so that base..base+ports-1 stays inside SPORT_RANGE."""
+    return (rng or random).randint(SPORT_RANGE[0], max(SPORT_RANGE[0], SPORT_RANGE[1] - ports + 1))
+
+
+def ephemeral_range(path: str = EPHEMERAL_RANGE_PATH) -> Optional[Tuple[int, int]]:
+    """The OS's ephemeral port range, or None if unknown (not Linux)."""
+    try:
+        with open(path) as f:
+            lo, hi = (int(x) for x in f.read().split()[:2])
+        return lo, hi
+    except (OSError, ValueError):
+        return None
+
+
+def sport_range_conflict(path: str = EPHEMERAL_RANGE_PATH) -> Optional[str]:
+    """A message if SPORT_RANGE overlaps the OS ephemeral range, else None."""
+    eph = ephemeral_range(path)
+    if eph is None or eph[1] < SPORT_RANGE[0] or SPORT_RANGE[1] < eph[0]:
+        return None
+    return (f"probe source ports {SPORT_RANGE[0]}-{SPORT_RANGE[1]} overlap the OS ephemeral range "
+            f"{eph[0]}-{eph[1]} ({path}); probes could collide with this host's own connections")
 
 
 def _local_src_ip(dst_ip: str, dport: int) -> str:
@@ -182,26 +246,48 @@ def run_once(dst: str, port: int, options: ProbeOptions, sport_base: Optional[in
     except OSError as exc:
         raise ProbeError(f"no route to {dst_ip}: {exc}") from exc
     if sport_base is None:
-        sport_base = random_sport_base()
+        sport_base = random_sport_base(ports=options.ports_needed)
 
-    flows, graph = run_multipath(
-        dst_ip=dst_ip,
-        dport=port,
-        flows=options.flows,
-        probes_per_hop=options.probes_per_hop,
-        max_ttl=options.max_ttl,
-        timeout=options.timeout,
-        delay=options.delay,
-        sport_base=sport_base,
-    )
+    tracer.LIMITER.set_rate(options.max_pps)
+    started = time.monotonic()
+    stop_reason = None
+    if options.adaptive:
+        flows, graph, stop_reason = run_quick(
+            dst_ip=dst_ip,
+            dport=port,
+            probes_per_hop=options.probes_per_hop,
+            max_ttl=options.max_ttl,
+            timeout=options.timeout,
+            delay=options.delay,
+            sport_base=sport_base,
+            first=options.flows,
+            step=options.step,
+            max_flows=options.max_flows,
+            budget_s=options.budget_s,
+        )
+    else:
+        flows, graph = run_multipath(
+            dst_ip=dst_ip,
+            dport=port,
+            flows=options.flows,
+            probes_per_hop=options.probes_per_hop,
+            max_ttl=options.max_ttl,
+            timeout=options.timeout,
+            delay=options.delay,
+            sport_base=sport_base,
+        )
     status, reason = STATUS_OK, None
     if flows and all(f.status == STATUS_NO_REPLY_FROM_FIRST_HOPS for f in flows):
         status, reason = STATUS_NO_REPLY_FROM_FIRST_HOPS, "no reply at TTL 1 or 2 on any flow"
-    return _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason)
+    result = _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason)
+    result.stop_reason = stop_reason
+    result.duration_s = round(time.monotonic() - started, 2)
+    return result
 
 
 def _result(dst, dst_ip, src_ip, port, options, flows, graph, status, reason) -> TraceResult:
     return TraceResult(
+        mode="quick" if options.adaptive else "fixed",
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         src=src_ip,
         dst=dst_ip,

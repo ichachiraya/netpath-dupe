@@ -190,3 +190,44 @@ def test_cli_prints_local_network_down_line_and_still_saves(monkeypatch, tmp_pat
         assert [r["probe_status"] for r in store.list_runs()] == [STATUS_LOCAL_NETWORK_DOWN]
     finally:
         store.close()
+
+
+def test_sport_range_is_outside_the_linux_ephemeral_range(tmp_path):
+    f = tmp_path / "range"
+    f.write_text("32768\t60999\n")
+    assert runner.sport_range_conflict(str(f)) is None
+    f.write_text("15000 60999\n")
+    assert "overlap" in runner.sport_range_conflict(str(f))
+    assert runner.sport_range_conflict(str(tmp_path / "missing")) is None
+    import random as _r
+    rng = _r.Random(3)
+    for _ in range(200):
+        base = runner.random_sport_base(rng, ports=16)
+        assert runner.SPORT_RANGE[0] <= base and base + 15 <= runner.SPORT_RANGE[1]
+
+
+def test_run_once_quick_uses_run_quick_and_records_mode(monkeypatch):
+    calls = _fake_network(monkeypatch)
+    seen = {}
+
+    def quick(**kw):
+        seen.update(kw)
+        flows = [FlowResult(sport=kw["sport_base"], dport=443, dst_ip="192.0.2.10", isn=1, base_ip_id=0)]
+        return flows, PathGraph(), "nothing_new"
+
+    monkeypatch.setattr(runner, "run_quick", quick)
+    opts = runner.ProbeOptions.quick(runner.ProbeOptions(), max_flows=8)
+    result = runner.run_once("example.test", 443, opts, sport_base=10000)
+    assert "probe" not in calls  # run_multipath not used
+    assert (seen["first"], seen["step"], seen["max_flows"], seen["budget_s"]) == (4, 4, 8, 60.0)
+    assert (result.mode, result.stop_reason) == ("quick", "nothing_new")
+    assert result.duration_s is not None
+    fixed = runner.run_once("example.test", 443, runner.ProbeOptions(), sport_base=10000)
+    assert (fixed.mode, fixed.stop_reason) == ("fixed", None)
+
+
+def test_max_pps_cap(capsys):
+    import argparse
+    args = argparse.Namespace(probes_per_hop=3, flows=3, max_pps=80.0, i_know_what_im_doing=False)
+    runner.apply_safety_caps(args)
+    assert args.max_pps == runner.MAX_SAFE_PPS and "capped" in capsys.readouterr().err

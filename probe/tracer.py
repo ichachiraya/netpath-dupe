@@ -232,6 +232,47 @@ class _SendPacer:
         self._last_send = self._clock()
 
 
+class DstRateLimiter:
+    """At most max_pps packets per second to one destination IP, counting
+    everything this process sends there: probes at every TTL and RSTs
+    (docs/multipath-design.md, decision 4). Works across flows and runs,
+    on top of each flow's own _SendPacer. clock/sleep are injectable."""
+
+    def __init__(
+        self,
+        max_pps: float,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.set_rate(max_pps)
+        self._clock = clock
+        self._sleep = sleep
+        self._next: Dict[str, float] = {}
+
+    def set_rate(self, max_pps: float) -> None:
+        if max_pps <= 0:
+            raise ValueError("max_pps must be positive")
+        self.max_pps = max_pps
+        self._gap = 1.0 / max_pps
+
+    def wait(self, dst_ip: str) -> None:
+        """Sleep until one more packet to dst_ip fits, then count it."""
+        now = self._clock()
+        at = self._next.get(dst_ip, now)
+        if at > now:
+            self._sleep(at - now)
+            now = at
+        self._next[dst_ip] = now + self._gap
+        if len(self._next) > 1024:  # forget destinations not probed lately
+            self._next = {ip: t for ip, t in self._next.items() if t > now}
+
+
+# Default per-destination limit for this process; runner.run_once sets
+# it from ProbeOptions.max_pps.
+DEFAULT_MAX_PPS = 20.0
+LIMITER = DstRateLimiter(DEFAULT_MAX_PPS)
+
+
 def _match_replies(captured, dst_ip, dport, sport, isn, base_id, ttl, sent_times) -> Dict[int, ProbeReply]:
     """Match captured packets to the probes sent at this TTL.
 
@@ -272,6 +313,7 @@ def _probe_one_ttl(
     probes_per_hop: int,
     timeout: float,
     pacer: _SendPacer,
+    limiter: Optional[DstRateLimiter] = None,
 ) -> List[ProbeReply]:
     """Send probes_per_hop SYN probes at a fixed TTL and collect replies.
 
@@ -299,6 +341,7 @@ def _probe_one_ttl(
         for idx in range(probes_per_hop):
             pkt = build_probe(dst_ip, dport, sport, ttl, idx, isn, base_id)
             pacer.wait()
+            (limiter or LIMITER).wait(dst_ip)
             sent_times[idx] = time.time()
             send(pkt, verbose=False)
             _raise_if_stopped()
@@ -333,6 +376,7 @@ def run_flow(
     timeout: float,
     delay: float,
     rng: random.Random = None,
+    limiter: Optional[DstRateLimiter] = None,
 ) -> FlowResult:
     """Trace one flow: constant (sport, dport, dst_ip), TTL 1..max_ttl.
 
@@ -357,7 +401,7 @@ def run_flow(
     status = STATUS_OK
 
     for ttl in range(1, max_ttl + 1):
-        replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, pacer)
+        replies = _probe_one_ttl(dst_ip, dport, sport, isn, base_id, ttl, probes_per_hop, timeout, pacer, limiter)
         hop = build_hop_stats(ttl, replies, probes_per_hop)
         hops.append(hop)
 
@@ -370,6 +414,7 @@ def run_flow(
                 # value is what it now expects as our next seq -- use
                 # it as the RST's seq so the reset lands in-window.
                 rst = build_rst(dst_ip, dport, sport, seq=(isn + 1) & 0xFFFFFFFF, ack=0)
+                (limiter or LIMITER).wait(dst_ip)
                 send(rst, verbose=False)
                 _raise_if_stopped()
             break

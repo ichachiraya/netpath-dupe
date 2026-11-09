@@ -16,10 +16,11 @@ Type=simple
 User=pathprobe
 Group=pathprobe
 EnvironmentFile=/etc/pathprobe/pathprobe.env
-# $PATHPROBE_TARGETS and $PATHPROBE_EXTRA_ARGS are split on whitespace
-# (one word per target / flag); ${...} values are passed as one word.
+# Targets come from the database (edited in the UI). $PATHPROBE_TARGETS
+# is read from the environment only to seed an empty targets table.
+# $PATHPROBE_EXTRA_ARGS is split on whitespace (one word per flag);
+# ${...} values are passed as one word.
 ExecStart=/opt/pathprobe/.venv/bin/pathprobe-scheduler \
-    --target $PATHPROBE_TARGETS \
     --interval ${PATHPROBE_INTERVAL} \
     --flows ${PATHPROBE_FLOWS} \
     --probes-per-hop ${PATHPROBE_PROBES_PER_HOP} \

@@ -10,6 +10,7 @@ set -eu
 PREFIX=/opt/pathprobe
 CONF_DIR=/etc/pathprobe
 UNIT=pathprobe-scheduler.service
+SERVER_UNIT=pathprobe-server.service
 USER_NAME=pathprobe
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -77,7 +78,8 @@ fi
 # package when its version is unchanged (it usually is: 0.1.0), so the
 # second pass force-reinstalls just pathprobe to always get the copied
 # code.
-"$PREFIX/.venv/bin/pip" install --quiet --upgrade "$PREFIX"
+# [server] adds the web UI (fastapi, uvicorn); the scheduler doesn't use it.
+"$PREFIX/.venv/bin/pip" install --quiet --upgrade "$PREFIX[server]"
 "$PREFIX/.venv/bin/pip" install --quiet --force-reinstall --no-deps "$PREFIX"
 rm -rf "$PREFIX/build" "$PREFIX"/*.egg-info
 
@@ -93,7 +95,15 @@ fi
 
 echo "==> unit /etc/systemd/system/$UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$UNIT" "/etc/systemd/system/$UNIT"
+install -m 644 -o root -g root "$REPO_DIR/deploy/$SERVER_UNIT" "/etc/systemd/system/$SERVER_UNIT"
 systemctl daemon-reload
+
+# An env file from before the web UI lacks its settings (this script
+# never overwrites it), and the server unit can't start without them.
+if ! grep -q '^PATHPROBE_SERVER_HOST=' "$CONF_DIR/pathprobe.env"; then
+    echo "NOTE: $CONF_DIR/pathprobe.env has no PATHPROBE_SERVER_* settings yet."
+    echo "      Copy them from $CONF_DIR/pathprobe.env.example before starting pathprobe-server."
+fi
 
 cat <<EOF
 
@@ -104,7 +114,12 @@ Installed. The service is NOT enabled or started. Next:
   systemctl status pathprobe-scheduler
   journalctl -u pathprobe-scheduler -f
 
+Web UI (optional; read PATHPROBE_SERVER_* in the env file first):
+
+  sudo systemctl enable --now pathprobe-server
+  journalctl -u pathprobe-server -f
+
 After upgrading (re-running this script) on a running service:
 
-  sudo systemctl restart pathprobe-scheduler
+  sudo systemctl restart pathprobe-scheduler pathprobe-server
 EOF

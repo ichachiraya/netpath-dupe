@@ -8,6 +8,8 @@ swapped without touching probe code.
 
 from __future__ import annotations
 
+import datetime
+
 from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
 
 from probe.models import TraceResult
@@ -22,6 +24,10 @@ class StorageError(ValueError):
     (bad URL, unreachable database, failed save)."""
 
 
+class DuplicateTargetError(StorageError):
+    """add_target/update_target: another target already has this host:port."""
+
+
 @runtime_checkable
 class ResultStore(Protocol):
     def save_result(self, result: ResultLike) -> int:
@@ -31,14 +37,22 @@ class ResultStore(Protocol):
         """
         ...
 
-    def list_runs(self, dst: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_runs(
+        self,
+        dst: Optional[str] = None,
+        limit: int = 50,
+        dst_input: Optional[str] = None,
+        port: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         """Run summaries (no hops, no raw result), newest first.
 
         Each summary includes "probe_status" ("ok",
         "local_network_down" or "no_reply_from_first_hops"), so a
         dashboard can tell "probe offline" from a real path outage.
 
-        dst filters on the resolved destination IP.
+        dst filters on the resolved destination IP, dst_input on the
+        host as it was asked for (how a target's runs are found), port
+        on the destination port.
         """
         ...
 
@@ -47,6 +61,58 @@ class ResultStore(Protocol):
         rows) and "result" (the full TraceResult dict as saved).
 
         Raises KeyError if run_id does not exist.
+        """
+        ...
+
+    # ---- probe targets (docs/targets-design.md) ----
+    # A target dict: id, host, port, name, enabled, interval_s, mode,
+    # max_flows, flows, created_at, updated_at (ISO 8601 UTC strings). Values are stored
+    # as given: callers validate with probe.targets first.
+
+    def list_targets(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        """All targets (or only enabled ones), oldest first."""
+        ...
+
+    def add_target(
+        self, host: str, port: int, name: Optional[str] = None,
+        interval_s: Optional[int] = None, enabled: bool = True,
+        mode: str = "quick", max_flows: Optional[int] = None, flows: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Insert a target and return it. Raises DuplicateTargetError if
+        host:port exists already."""
+        ...
+
+    def update_target(self, target_id: int, **fields: Any) -> Dict[str, Any]:
+        """Change some of host, port, name, enabled, interval_s, mode,
+        max_flows, flows; return
+        the updated target. Raises KeyError if it doesn't exist,
+        DuplicateTargetError if the new host:port is taken, ValueError
+        for an unknown field."""
+        ...
+
+    def delete_target(self, target_id: int) -> Dict[str, Any]:
+        """Remove a target and return it as it was. Its runs stay: they
+        are found by host and port, see delete_runs. Raises KeyError if
+        it doesn't exist."""
+        ...
+
+    def delete_runs(self, dst_input: str, port: int) -> int:
+        """Delete every run (and its hops) of host-as-asked + port, in one
+        transaction; return how many runs were deleted."""
+        ...
+
+    def prune_runs(
+        self, thin_before: datetime.datetime, delete_before: datetime.datetime,
+        thin_from: Optional[datetime.datetime] = None, batch: int = 500,
+    ) -> Dict[str, int]:
+        """Run retention (docs/multipath-design.md, decision 3).
+
+        Deletes every run started before delete_before. Runs started in
+        [delete_before (or thin_from if later), thin_before) are thinned:
+        per host-as-asked + port, the first run of each UTC hour stays,
+        and so does every notable run (probe_status != "ok" or not
+        reached); the rest are deleted. Works in short transactions of
+        `batch` runs. Returns {"deleted": n, "thinned": m}.
         """
         ...
 

@@ -110,6 +110,45 @@ Notes for working on pathprobe. See README.md for usage.
     a package whose version (0.1.0) didn't change. Status: `systemctl status pathprobe-scheduler`;
     logs: `journalctl -u pathprobe-scheduler` (stdout; the `alembic`
     logger is set to WARNING). Details/uninstall: `deploy/README.md`.
+- **UI / server (`server/`)**: `pathprobe-server` (FastAPI, optional
+  `[server]` extra) serves a read-only JSON API and the static page in
+  `server/static/` (plain HTML/CSS/JS, no build step, no JS libraries).
+  It reads only through `open_store(url, migrate=False)` +
+  `check_schema()`, and never writes unless `--migrate`. Logic lives in
+  `server/views.py` (pure, tested without FastAPI); it must not import
+  `probe.multipath` / `probe.tracer` (they pull in Scapy), so
+  `views.hop_node_id` copies `multipath._hop_node_id` and a test keeps
+  them in sync. Phase 3 ingest goes into this same app.
+  - Style rules (user-agreed): flowers carry data (centre number =
+    flows through the hop, petal colour = health, faint petals = share
+    of probes lost; always 8 petals), all
+    icons hand-drawn SVG in `draw.js`, never emoji; playful in drawings,
+    serious in numbers (IPs/numbers in mono, plain status wording);
+    don't make it look like a generic AI-made page. See
+    `server/README.md` "UI style".
+  - "Path changed" is NOT "a new router appeared": random sports per
+    run make the ECMP sample differ every run. See `server/README.md`.
+- **Managed targets:** targets live in the `targets` table, edited in
+  the UI's Targets tab (`pathprobe-server --allow-edits`). Without
+  `--target`, the scheduler is a `ManagedScheduler`: re-reads enabled
+  targets before every run, per-target interval, most overdue first,
+  still one run at a time; an empty table is seeded once from
+  `$PATHPROBE_TARGETS`. Validation is `probe/targets.py`, shared by
+  scheduler and server. A target's runs are found by `runs.dst_input`
+  (host as asked) + port, not by id. Turn off keeps history; delete
+  removes the target and its runs. Design, decisions and what's not
+  built (per-probe sources): `docs/targets-design.md`.
+- **Multipath discovery:** `docs/multipath-design.md` (decisions and
+  phases; each phase needs the user's approval before coding). Built:
+  transit likelihood (phase 1); phase 2 = Quick (`multipath.run_quick`,
+  default for managed targets, per-target `max_flows`), random ports in
+  `runner.SPORT_RANGE` 10000-19999 (outside the ephemeral range; the
+  scheduler refuses to start on overlap; 20000-32767 is reserved for the
+  phase 4 discovery worker), `tracer.DstRateLimiter` (20 pps per
+  destination IP), retention (`ResultStore.prune_runs`, hourly in the
+  scheduler), block detection + back-off (`probe/blocking.py`, run
+  status `possibly_blocked`). Fixed flows (phase 3) and Full discovery
+  (phase 4) are refused by `probe.targets.normalize_mode` until built.
 - Only `probe/tracer.py` sends/receives packets. `packets.py`, `stats.py`,
   `multipath.build_graph()` and `probe/storage/` are tested without root.
   Never run anything with sudo from an automated session.

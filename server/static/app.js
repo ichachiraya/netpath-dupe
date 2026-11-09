@@ -1,0 +1,688 @@
+/* pathprobe UI: reads the read-only API (server/app.py) and draws it
+   with the icons from draw.js. No build step, no libraries. */
+
+const RUNS_SHOWN = 24;
+const REFRESH_MS = 60000;
+
+const state = {
+  targets: [], tk: null,      // tk = "dst:port"
+  runs: [], idx: null,        // timeline entries, oldest first
+  graph: null,                // /graph of the selected run (all flows)
+  sel: null,                  // selected node id; its flows are highlighted
+};
+const $ = id => document.getElementById(id);
+const cur = () => state.runs[state.idx];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ms = v => v == null ? '–' : v.toFixed(1);
+const pctOf = n => n.loss_pct == null ? '–' : `${Math.round(n.loss_pct)}%`;
+const ipNum = ip => ip.split('.').reduce((a, b) => a * 256 + +b, 0);
+const ipCmp = (a, b) => (a.includes(':') || b.includes(':')) ? a.localeCompare(b) : ipNum(a) - ipNum(b);
+const when = iso => new Date(iso);
+const hhmm = iso => when(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const fullTime = iso => when(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+function ago(iso) {
+  const m = Math.round((Date.now() - when(iso)) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
+
+async function api(path) {
+  const res = await fetch(path, { headers: { Accept: 'application/json' } });
+  let body = null;
+  try { body = await res.json(); } catch (e) { /* not JSON */ }
+  if (!res.ok) throw new Error((body && body.detail) || `${res.status} ${res.statusText}`);
+  return body;
+}
+
+// POST / PATCH / DELETE with a JSON body (the server refuses other
+// content types). Errors carry the server's message and form field.
+async function apiSend(method, path, body = {}) {
+  const res = await fetch(path, {
+    method, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* not JSON */ }
+  if (!res.ok) {
+    const d = data && data.detail;
+    const err = new Error(d && d.message ? d.message : (typeof d === 'string' ? d : `${res.status} ${res.statusText}`));
+    err.field = d && d.field;
+    throw err;
+  }
+  return data;
+}
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+const VINE = { ok: 'v-ok', rl: 'v-rl', warn: 'v-warn', loss: 'v-loss', off: 'v-off' };
+const BUD = { ok: 'ok', rl: 'warn', warn: 'warn', loss: 'loss', off: 'off' };
+
+/* ---------------- whole-page states ---------------- */
+function showState(kind, title, text) {
+  const box = $('state-box');
+  $('app').hidden = kind !== null;
+  if (kind === null) { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="card"><div class="empty${kind === 'error' ? ' error' : ''}"><svg viewBox="0 0 100 70" aria-hidden="true"></svg><h3>${esc(title)}</h3><p>${text}</p></div></div>`;
+  const svg = box.querySelector('svg');
+  if (kind === 'loading') flower(el('g', { class: 'spin' }, svg), 50, 35, { n: 5, s: 1.4, seed: 99 });
+  else pot(svg, 50, 40, 1, 31);
+}
+
+/* ---------------- loading ---------------- */
+const keyOf = t => `${t.host}:${t.port}`;
+function targetLabel(t) {
+  const addr = keyOf(t);
+  return t.name ? `${t.name} (${addr})` : addr;
+}
+
+async function init() {
+  flower(el('g', {}, $('logo')), 19, 19, { n: 5, s: .95, seed: 5 });
+  renderGuide();
+  window.addEventListener('hashchange', route);
+  $('target').addEventListener('change', () => { state.tk = $('target').value; state.idx = null; renderDelRuns(); loadRuns(); });
+  showState('loading', 'Loading runs', 'Fetching targets from the server.');
+  try {
+    await loadTargets();
+  } catch (e) {
+    showState('error', "Couldn't load runs", `${esc(e.message)}. Is <code>pathprobe-server</code> still running?`);
+    route();
+    return;
+  }
+  route();
+  setInterval(refresh, REFRESH_MS);
+}
+
+// Is a scheduler saving runs into this database? Nothing saved for
+// 2 default intervals (min 10 min) = probably not; then a new target
+// will never run, and the page should say so instead of "right away".
+function schedulerQuiet() {
+  const info = state.targetsInfo;
+  if (!info) return null;
+  const limit = Math.max(600, 2 * info.default_interval_s) * 1000;
+  const last = info.last_run_saved_at ? new Date(info.last_run_saved_at).getTime() : null;
+  if (last !== null && Date.now() - last < limit) return null;
+  return last === null
+    ? 'No probe has saved any run in this database yet.'
+    : `No probe has saved a run in this database for ${ago(info.last_run_saved_at).replace(' ago', '')}.`;
+}
+const QUIET_HELP = 'pathprobe-scheduler doesn\'t seem to be running against this database, so nothing gets probed. Start it (production: <code>sudo systemctl status pathprobe-scheduler</code>) with the same <code>--db</code>.';
+
+// Targets for the Runs dropdown: managed targets that are on, plus any
+// target (on, off or unmanaged) that has runs to look at.
+async function loadTargets() {
+  state.targetsInfo = await api('/v1/targets');
+  state.targets = state.targetsInfo.targets.filter(t => t.last_run || (t.managed && t.enabled));
+  const sel = $('target');
+  sel.innerHTML = '';
+  for (const t of state.targets) {
+    const o = document.createElement('option');
+    o.value = keyOf(t);
+    o.textContent = targetLabel(t) + (t.managed && !t.enabled ? ' · off' : '') + (!t.managed ? ' · not in targets' : '');
+    sel.appendChild(o);
+  }
+  if (!state.targets.some(t => keyOf(t) === state.tk)) { state.tk = state.targets.length ? keyOf(state.targets[0]) : null; state.idx = null; }
+  sel.value = state.tk || '';
+  renderDelRuns();
+}
+
+// Runs page: a host that isn't a target any more can have its runs
+// deleted here. Targets are deleted (with their runs) on the Targets page.
+function renderDelRuns(confirming = false) {
+  const box = $('del-runs');
+  const t = state.targets.find(x => keyOf(x) === state.tk);
+  box.hidden = !(t && !t.managed && state.targetsInfo.editable);
+  if (box.hidden) { box.innerHTML = ''; return; }
+  if (!confirming) {
+    box.innerHTML = '<button type="button" class="linkbtn danger">Delete runs</button>';
+    box.querySelector('button').addEventListener('click', () => renderDelRuns(true));
+    return;
+  }
+  box.innerHTML = `<span class="confirm">Delete every run of ${esc(keyOf(t))}? This can't be undone. <button type="button" class="linkbtn danger yes">Delete</button> <button type="button" class="linkbtn no">Keep</button></span>`;
+  box.querySelector('.no').addEventListener('click', () => renderDelRuns(false));
+  box.querySelector('.yes').addEventListener('click', async e => {
+    e.currentTarget.disabled = true;
+    try {
+      const out = await apiSend('DELETE', `/v1/runs?${targetQuery()}`);
+      await loadTargets();
+      state.idx = null; state.runs = [];
+      route();
+      $('meta').textContent = `Deleted ${plural(out.deleted_runs, 'run')} of ${keyOf(t)}.`;
+      setTimeout(() => { $('meta').textContent = ''; }, 8000);
+    } catch (err) {
+      box.innerHTML = `<span class="confirm err">Couldn't delete: ${esc(err.message)}</span>`;
+    }
+  });
+}
+
+// Hash routing: #targets shows the Targets page, anything else Runs.
+function route() {
+  const targets = location.hash === '#targets';
+  $('view-runs').hidden = targets;
+  $('view-targets').hidden = !targets;
+  for (const [id, on] of [['tab-runs', !targets], ['tab-targets', targets]]) {
+    if (on) $(id).setAttribute('aria-current', 'page'); else $(id).removeAttribute('aria-current');
+  }
+  $('target-field').hidden = targets || !state.targets.length;
+  if (targets) { TargetsPage.show(); return; }
+  if (!state.targets.length) {
+    const editable = state.targetsInfo && state.targetsInfo.editable;
+    showState('empty', 'Nothing planted yet', editable
+      ? 'No targets yet. Add your first one on the <a href="#targets">Targets</a> tab; it runs right away.'
+      : 'No targets and no runs yet. Start <code>pathprobe-server --allow-edits</code> to add targets here, or set <code>PATHPROBE_TARGETS</code> for the scheduler.');
+    return;
+  }
+  if (state.idx === null || !state.runs.length) loadRuns();
+}
+
+// Open the Runs page on one target (used by the Targets page).
+function openRuns(t) {
+  state.tk = keyOf(t);
+  state.idx = null;
+  if (location.hash === '#runs') { $('target').value = state.tk; loadRuns(); }
+  else location.hash = '#runs';
+}
+
+function targetQuery() {
+  const [host, port] = [state.tk.slice(0, state.tk.lastIndexOf(':')), state.tk.slice(state.tk.lastIndexOf(':') + 1)];
+  return `host=${encodeURIComponent(host)}&port=${port}`;
+}
+
+async function loadRuns() {
+  if (!state.tk) return;
+  $('target').value = state.tk;
+  try {
+    state.runs = (await api(`/v1/runs?${targetQuery()}&limit=${RUNS_SHOWN}`)).runs;
+  } catch (e) {
+    showState('error', "Couldn't load runs", `${esc(e.message)}.`);
+    return;
+  }
+  showState(null);
+  if (!state.runs.length) {
+    const t = state.targets.find(x => keyOf(x) === state.tk);
+    showState('empty', 'Nothing planted yet', t && t.managed && t.enabled
+      ? (schedulerQuiet()
+        ? `${esc(targetLabel(t))} hasn't run yet. ${esc(schedulerQuiet())} ${QUIET_HELP}`
+        : `${esc(targetLabel(t))} hasn't run yet. Its first run starts right away (after the run in progress, if there is one); this page checks every few seconds.`)
+      : 'No runs for this target.');
+    // Waiting for a new target's first run: look again soon, not in a minute.
+    if (t && t.managed && t.enabled) {
+      const tk = state.tk;
+      setTimeout(() => { if (state.tk === tk && !state.runs.length && location.hash !== '#targets') loadTargets().then(loadRuns, () => {}); }, 5000);
+    }
+    return;
+  }
+  await selectRun(state.runs.length - 1);
+}
+
+// Every minute: pick up new runs. Follow the newest run only if it was
+// already selected, so a run you're reading never changes under you.
+async function refresh() {
+  if (location.hash === '#targets') { TargetsPage.refresh(); return; }
+  if (!state.tk) return;
+  if (!state.runs.length) { try { await loadTargets(); } catch (e) { return; } loadRuns(); return; }
+  const selectedId = cur() && cur().id;
+  const wasLatest = state.idx === state.runs.length - 1;
+  let runs;
+  try { runs = (await api(`/v1/runs?${targetQuery()}&limit=${RUNS_SHOWN}`)).runs; } catch (e) { return; }
+  if (!runs.length) return;
+  const changed = runs[runs.length - 1].id !== state.runs[state.runs.length - 1].id;
+  state.runs = runs;
+  if (changed && wasLatest) { await selectRun(runs.length - 1); return; }
+  const i = runs.findIndex(r => r.id === selectedId);
+  if (i >= 0) state.idx = i;
+  else if (changed) { await selectRun(runs.length - 1); return; }
+  renderTimeline();
+  renderMeta();
+}
+
+async function selectRun(i) {
+  state.idx = i; state.sel = null; state.graph = null;
+  renderTimeline();
+  renderMeta();
+  const run = cur();
+  if (run.probe_status !== 'local_network_down') {
+    try {
+      state.graph = await api(`/v1/runs/${run.id}/graph`);
+    } catch (e) {
+      $('path-body').innerHTML = `<div class="empty error"><h3>Couldn't load this run</h3><p>${esc(e.message)}.</p></div>`;
+      return;
+    }
+    if (state.idx !== i) return; // another run was picked meanwhile
+  }
+  renderRun(true);
+}
+
+// Flows through the selected node, or null = no selection / the probe
+// itself (every flow starts there, so nothing to highlight).
+function focusFlows() {
+  if (!state.graph || !state.sel) return null;
+  if (state.sel === '__droop') return new Set(state.graph.sports);
+  const n = state.graph.nodes.find(m => m.id === state.sel);
+  return n && n.kind !== 'src' ? new Set(n.flows) : null;
+}
+const totalFlows = () => (state.graph ? state.graph.sports.length : 0);
+// "x/y" in a flower centre if it fits, else just x (x/y is in the hover).
+const countLabel = (x, y) => (x < 10 && y < 10 ? `${x}/${y}` : String(x));
+
+/* ---------------- rendering ---------------- */
+function renderMeta() {
+  const run = state.runs[state.runs.length - 1];
+  $('meta').textContent = run ? `from ${run.src || 'this probe'} · last run ${ago(run.started_at)} · updates every minute` : '';
+}
+
+function renderTimeline() {
+  const svg = $('timeline');
+  svg.innerHTML = '';
+  const list = state.runs, step = Math.min(36, 860 / Math.max(list.length, 1));
+  list.forEach((run, i) => {
+    const x = 26 + i * step;
+    const g = el('g', { class: 'budbtn', tabindex: 0, role: 'button', 'aria-label': `Run at ${fullTime(run.started_at)}, ${run.label}`, 'aria-pressed': i === state.idx }, svg);
+    el('title', {}, g).textContent = `${fullTime(run.started_at)} · ${run.label}`;
+    el('rect', { x: x - step / 2 + 2, y: 2, width: step - 4, height: 40, rx: 6, class: 'ring' }, g);
+    bud(g, x, 14, run.status, 1, 300 + (run.id % 997));
+    if (i === state.idx) el('path', { d: `M${x - 5} 49 L${x} 43 L${x + 5} 49 Z`, class: 'caret' }, svg);
+    const open = () => selectRun(i);
+    g.addEventListener('click', open);
+    g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+  });
+  const marks = [...new Set([0, Math.floor((list.length - 1) / 2), list.length - 1])];
+  marks.forEach(i => text(svg, 26 + i * step, 62, hhmm(list[i].started_at), 'lbl'));
+  const c = { ok: 0, warn: 0, loss: 0, off: 0 };
+  list.forEach(r => c[r.status]++);
+  $('tl-head').innerHTML = `<b>Last ${list.length} runs</b> · one bud per run · pick a bud to open that run`;
+  $('tl-count').textContent = `${c.ok} clean · ${c.warn} with warnings · ${c.loss} not reached · ${c.off} probe offline`;
+}
+
+function renderRun(animate) {
+  renderSummary();
+  renderFlows();
+  renderPath(animate);
+  renderTable();
+  renderDetails();
+}
+
+const CHIP = { ok: 'ok', warn: 'warn', loss: 'loss', off: 'off' };
+function renderSummary() {
+  const run = cur(), facts = [];
+  facts.push(`<span title="${esc(fullTime(run.started_at))}"><b>${esc(hhmm(run.started_at))}</b> · ${esc(ago(run.started_at))}</span>`);
+  if (run.probe_status === 'local_network_down') {
+    facts.push(`<span>local network down: <b>${esc(run.probe_status_reason || 'unknown reason')}</b></span>`);
+  } else {
+    const mode = run.mode === 'quick' ? 'Quick' : 'Fixed';
+    facts.push(`<span>${mode} · <b>${run.flows}</b> flows · <b>${run.probes_per_hop ?? '?'}</b> probes per hop${run.duration_s != null ? ` · took <b>${Math.round(run.duration_s)}</b> s` : ''}</span>`);
+    if (run.stop_text) {
+      const early = run.stop_reason === 'time_budget' || run.stop_reason === 'flow_cap';
+      facts.push(`<span title="${esc(early ? 'There may be paths these flows did not find.' : '')}">${early ? '<b>stopped early</b>: ' : 'stopped: '}${esc(run.stop_text)}</span>`);
+    }
+    if (run.backed_off) facts.push('<span><b>backed off</b>: fewer flows and a longer interval, because the target looked blocked</span>');
+    if (run.probe_status === 'possibly_blocked') facts.push(`<span><b>possibly blocked</b> (or the service is down): ${esc(run.probe_status_reason || '')}</span>`);
+    const dest = state.graph && state.graph.nodes.find(n => n.kind === 'dest');
+    if (run.reached && dest) facts.push(`<span>${esc(run.dest_reply || 'reply')} in <b>${dest.ttl}</b> hops · <b>${ms(dest.rtt_avg_ms)}</b> ms</span>`);
+    else facts.push(`<span>no answer from ${esc(run.dst)} up to TTL <b>${state.graph ? state.graph.max_ttl_seen : '?'}</b></span>`);
+    if (run.reached && run.flows_reached < run.flows) facts.push(`<span><b>${run.flows - run.flows_reached}</b> of ${run.flows} flows didn't reach it</span>`);
+    if (run.prev_dest_ttl != null) facts.push(`<span>path length <b>${run.prev_dest_ttl} → ${run.dest_ttl}</b> hops</span>`);
+    if (run.new_hops.length) {
+      const list = run.new_hops.map(h => `${h.ip} (TTL ${h.ttl})`).join(', ');
+      facts.push(`<span title="${esc(list)}">${run.new_hops.length} router${run.new_hops.length > 1 ? 's' : ''} not seen in the last 12 runs</span>`);
+    }
+  }
+  $('summary').innerHTML = `<h1>Run #${run.id}</h1><span class="chip ${CHIP[run.status]}">${esc(run.label)}</span><div class="facts">${facts.join('')}</div>`;
+}
+
+// Above the path: what's highlighted, and how to clear it.
+function renderFlows() {
+  const box = $('flows');
+  box.innerHTML = '';
+  if (!state.graph) return;
+  const focus = focusFlows();
+  if (!focus) {
+    box.innerHTML = `<span class="hint-s">Pick a hop to highlight the flows through it</span>`;
+    return;
+  }
+  const n = state.graph.nodes.find(m => m.id === state.sel);
+  const where = state.sel === '__droop' ? 'that ended without reaching it' : `through ${n && n.ip ? n.ip : `TTL ${n ? n.ttl : '?'}`}`;
+  box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b> flows ${esc(where)}</span> <button type="button" class="linkbtn">Show all</button>`;
+  box.querySelector('button').addEventListener('click', () => select(null));
+}
+
+// Adds a "droop" destination node when the run didn't reach it, linked
+// from the last node of every flow.
+function withDroop(G, run) {
+  const nodes = G.nodes.map(n => ({ ...n })), edges = G.edges.slice();
+  if (run.reached) return { nodes, edges };
+  const next = new Map();
+  for (const e of edges) for (const s of e.flows) next.set(`${e.src}|${s}`, e.dst);
+  const droop = { id: '__droop', kind: 'droop', ttl: G.max_ttl_seen + 1, flows: G.sports.slice(), health: 'off' };
+  const ends = new Map();
+  for (const s of G.sports) {
+    let at = 'src', guard = 0;
+    while (next.has(`${at}|${s}`) && guard++ < 300) at = next.get(`${at}|${s}`);
+    if (!ends.has(at)) ends.set(at, []);
+    ends.get(at).push(s);
+  }
+  const measured = G.share_flows > 0;
+  for (const [from, flows] of ends) {
+    // Flows that ended at `from` vs flows that reached it: same "x of y" as stored edges.
+    const reached = from === 'src' ? G.share_flows : ((G.nodes.find(n => n.id === from) || {}).flows || []).length;
+    edges.push({
+      src: from, dst: droop.id, flows, crossed: flows.length, reached,
+      share: measured && reached ? flows.length / reached : null, silent: from.startsWith('*'),
+    });
+  }
+  nodes.push(droop);
+  return { nodes, edges };
+}
+
+// Layout: a column per TTL, wide enough for an IP label (~100 px) plus
+// air; rows grow with the busiest column so labels never stack.
+// A node label on a small white box, so lines pass under it instead of
+// through it. Width from the mono font (~0.62 em per character).
+function labelText(g, x, y, str, cls) {
+  const w = String(str).length * 6.6 + 8;
+  el('rect', { x: (x - w / 2).toFixed(1), y: y - 10, width: w.toFixed(1), height: 13.5, rx: 3, class: 'lbl-bg' }, g);
+  return text(g, x, y, str, cls);
+}
+const COLW = 150, X0 = 60, TOP = 50, ROWH = 112, MIN_H = 330;
+function renderPath(animate) {
+  const body = $('path-body'), run = cur();
+  body.innerHTML = '';
+  $('lower').hidden = !state.graph;
+  if (run.probe_status === 'local_network_down') {
+    body.innerHTML = `<div class="empty"><svg viewBox="0 0 100 70" aria-hidden="true"></svg><h3>Nothing grew this round</h3><p>The probe's own network was down (${esc(run.probe_status_reason || 'unknown reason')}), so no probes were sent. This says nothing about the path to ${esc(run.dst)}.</p></div>`;
+    pot(body.querySelector('svg'), 50, 40, 1, 31);
+    return;
+  }
+  const G = withDroop(state.graph, run);
+  const focus = focusFlows(), total = totalFlows();
+  const byId = new Map(G.nodes.map(n => [n.id, n]));
+  const cols = new Map();
+  for (const n of G.nodes) { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
+  const pos = new Map();
+  const H = Math.max(MIN_H, ROWH * Math.max(...[...cols.values()].map(l => l.length)));
+  for (const [ttl, list] of cols) {
+    list.sort((a, b) => (a.ip ? 0 : 1) - (b.ip ? 0 : 1) || (a.ip && b.ip ? ipCmp(a.ip, b.ip) : a.id.localeCompare(b.id)));
+    list.forEach((n, j) => pos.set(n.id, [X0 + ttl * COLW, TOP + (j + .5) * H / list.length]));
+  }
+  const lastCol = Math.max(...cols.keys());
+  const W = X0 + lastCol * COLW + 90, HH = TOP + H + 46;
+  const wrap = document.createElement('div');
+  wrap.className = 'path-scroll';
+  body.appendChild(wrap);
+  const svg = el('svg', { id: 'path', width: W, height: HH, viewBox: `0 0 ${W} ${HH}`, role: 'img', 'aria-label': `Path from this probe to ${run.dst}` }, wrap);
+
+  for (const ttl of [...cols.keys()].sort((a, b) => a - b)) {
+    const kind = cols.get(ttl)[0].kind;
+    text(svg, X0 + ttl * COLW, 16, ttl === 0 ? 'PROBE' : kind === 'droop' ? 'DESTINATION' : `TTL ${ttl}`, 'lbl-head');
+  }
+
+  const outX = n => n.kind === 'src' ? 30 : n.kind === 'seed' ? 9 : 22;
+  const inX = n => n.kind === 'seed' ? 9 : n.kind === 'dest' ? 34 : n.kind === 'droop' ? 16 : 22;
+  const vines = el('g', {}, svg);
+  const shares = [];  // drawn last, above the flowers, shown on hover
+  for (const e of G.edges) {
+    const a = byId.get(e.src), b = byId.get(e.dst);
+    if (!a || !b) continue;
+    const pa = pos.get(a.id), pb = pos.get(b.id);
+    const g = el('g', {}, vines);
+    if (focus) g.classList.add(e.flows.some(s => focus.has(s)) ? 'hl' : 'dim');
+    if (animate) { g.classList.add('fadein'); g.style.animationDelay = `${a.ttl * 70}ms`; }
+    g.classList.add('link');
+    el('title', {}, g).textContent = linkText(run, b, e);
+    const d = vine(g, [pa[0] + outX(a), pa[1]], [pb[0] - inX(b), pb[1] + (b.kind === 'droop' ? 8 : 0)], {
+      flows: e.flows.length, share: e.share, cls: VINE[b.health], seed: hashStr(e.src + '>' + e.dst),
+    });
+    const hit = el('path', { d, class: 'hit' }, g);
+    // The share of the previous router's flows, shown on hover.
+    // Not on silent-hop links (counts split per flow) or "not reached".
+    if (e.share != null && !e.silent && b.kind !== 'droop') {
+      const p = hit.getPointAtLength(hit.getTotalLength() * .5);
+      shares.push([g, p, `${Math.round(e.share * 100)}%`]);
+    }
+  }
+  const notes = [];
+  if (G.edges.some(e => e.silent)) notes.push('Links touching a silent hop: a hop that doesn\'t answer is drawn once per flow, so their flow counts are split.');
+  if (!state.graph.share_flows && state.graph.sports.length) notes.push('Pinned source ports only: how traffic splits across links isn\'t measured in this run.');
+  if (notes.length) body.insertAdjacentHTML('beforeend', `<p class="path-note">${notes.map(esc).join(' ')}</p>`);
+
+  for (const n of G.nodes) {
+    const [x, y] = pos.get(n.id);
+    const g = el('g', { class: 'node', tabindex: 0, role: 'button', 'aria-label': nodeLabel(run, n) }, svg);
+    el('title', {}, g).textContent = nodeTitle(run, n, total);
+    g.dataset.id = n.id;
+    if (state.sel === n.id) g.classList.add('sel');
+    if (focus && n.kind !== 'src' && !n.flows.some(s => focus.has(s))) g.classList.add('dim');
+    const art = el('g', { class: 'art' + (animate ? ' grow' : '') }, g);
+    if (animate) art.style.animationDelay = `${n.ttl * 70}ms`;
+    const sd = hashStr(n.id);
+    const lc = n.health === 'loss' ? 'lbl lbl-loss' : (n.health === 'warn' || n.health === 'rl') ? 'lbl lbl-warn' : 'lbl';
+    const lost = (n.sent || 0) - (n.received || 0);
+    if (n.kind === 'src') {
+      el('circle', { cx: x, cy: y, r: 32, class: 'ring' }, g);
+      can(art, x, y, 1, 41);
+      labelText(g, x, y + 34, run.src || 'this probe', 'lbl-ip');
+    } else if (n.kind === 'hop') {
+      el('circle', { cx: x, cy: y, r: 27, class: 'ring' }, g);
+      blossom(art, x, y, { label: countLabel(n.flows.length, total), health: n.health, answered: n.received, sent: n.sent, rl: n.rate_limited && lost > 0, seed: sd });
+      labelText(g, x, y + 36, n.ip, 'lbl-ip');
+      labelText(g, x, y + 48, `${ms(n.rtt_avg_ms)} ms${lost ? ` · ${pctOf(n)}${n.rate_limited ? ' rl?' : ''}` : ''}`, lc);
+    } else if (n.kind === 'seed') {
+      el('circle', { cx: x, cy: y, r: 14, class: 'ring' }, g);
+      seed(art, x, y, .85, sd, n.rate_limited);
+      labelText(g, x, y + 22, n.rate_limited ? 'rl?' : 'no reply', n.rate_limited ? 'lbl lbl-warn' : 'lbl');
+    } else if (n.kind === 'dest') {
+      el('circle', { cx: x, cy: y + 8, r: 40, class: 'ring' }, g);
+      bloom(art, x, y, .9, sd, { label: countLabel(n.flows.length, total), health: n.health, answered: n.received, sent: n.sent, rl: n.rate_limited && lost > 0 });
+      labelText(g, x, y + 66, `${run.dst}:${run.port}`, 'lbl-ip');
+      labelText(g, x, y + 78, `${run.dest_reply || 'reply'} · ${ms(n.rtt_avg_ms)} ms`, lc);
+    } else if (n.kind === 'droop') {
+      el('circle', { cx: x, cy: y + 4, r: 38, class: 'ring' }, g);
+      droop(art, x - 14, y - 30, .9, sd);
+      labelText(g, x, y + 44, run.dst, 'lbl-ip');
+      labelText(g, x, y + 56, 'not reached', 'lbl lbl-loss');
+    }
+    const pick = () => select(n.id);
+    g.addEventListener('click', pick);
+    g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+  }
+
+  // Share labels only while the mouse is on their line, so they never
+  // sit on top of IPs. Own layer on top, so a shown label isn't hidden.
+  const layer = el('g', { class: 'share-layer' }, svg);
+  for (const [g, p, str] of shares) {
+    const t = text(layer, p.x, p.y - 7, str, 'lbl-share');
+    g.addEventListener('mouseenter', () => t.classList.add('show'));
+    g.addEventListener('mouseleave', () => t.classList.remove('show'));
+  }
+}
+
+// Pick a node (again = unpick): highlight its flows, show its numbers.
+function select(id) {
+  state.sel = state.sel === id ? null : id;
+  const wrap = document.querySelector('#path-body .path-scroll');
+  const left = wrap ? wrap.scrollLeft : 0;
+  renderFlows();
+  renderPath(false);
+  const again = document.querySelector('#path-body .path-scroll');
+  if (again) again.scrollLeft = left;
+  // Keep keyboard focus on the node that was picked (the path was redrawn).
+  const node = id && document.querySelector(`#path .node[data-id="${CSS.escape(id)}"]`);
+  if (node && document.activeElement === document.body) node.focus({ preventScroll: true });
+  renderDetails();
+  renderTable();
+}
+
+// Hover text for a line: it describes the hop the line leads into.
+function linkText(run, b, e) {
+  let flows = e.share == null
+    ? `${e.flows.length} flow${e.flows.length > 1 ? 's' : ''} on this link`
+    : `${e.crossed} of ${e.reached} flows took this link (${Math.round(e.share * 100)}%)`;
+  if (e.silent) flows += ' · silent hop: counts are split per flow';
+  if (b.kind === 'droop') return `${run.dst} not reached · ${flows}`;
+  if (b.kind === 'seed') return `No reply at TTL ${b.ttl}${b.rate_limited ? ', probably ICMP rate limiting' : ''} · ${flows}`;
+  const name = b.kind === 'dest' ? `${b.ip} (destination)` : b.ip;
+  if (b.health === 'ok') return `${name}: answered all ${b.sent} probes · ${flows}`;
+  const got = `${b.received} of ${b.sent} answered`;
+  if (b.health === 'rl') return `${name}: ${got}, but later hops are fine, so probably ICMP rate limiting (usually harmless) · ${flows}`;
+  return `${name}: ${got} (${pctOf(b)} lost), not explained by rate limiting · ${flows}`;
+}
+
+function nodeLabel(run, n) {
+  if (n.kind === 'src') return 'This probe';
+  if (n.kind === 'droop') return `${run.dst} not reached`;
+  if (n.kind === 'seed') return `TTL ${n.ttl}, no reply`;
+  return `TTL ${n.ttl}, ${n.ip}, ${n.received} of ${n.sent} answered`;
+}
+
+// Hover text for a node: the numbers the drawing only hints at.
+function nodeTitle(run, n, total) {
+  const flows = `Flows through it: ${n.flows.length} of ${total}`;
+  const pick = 'Click to highlight its flows';
+  if (n.kind === 'src') return `This probe (${run.src || ''})\n${total} flows start here`;
+  if (n.kind === 'droop') return `${run.dst} not reached\n${pick}`;
+  if (n.kind === 'seed') return `TTL ${n.ttl}: no reply${n.rate_limited ? ' (probably ICMP rate limiting)' : ''}\n${flows}\n${pick}`;
+  const lines = [
+    `${n.ip}${n.kind === 'dest' ? ' (destination)' : ''}`,
+    `TTL ${n.ttls.join(', ')}`,
+    `Latency min / avg / max: ${ms(n.rtt_min_ms)} / ${ms(n.rtt_avg_ms)} / ${ms(n.rtt_max_ms)} ms`,
+    `Loss: ${pctOf(n)} (${n.received} of ${n.sent} answered)${n.rate_limited && n.received < n.sent ? ', probably ICMP rate limiting' : ''}`,
+    flows,
+    pick,
+  ];
+  return lines.join('\n');
+}
+
+function renderTable() {
+  const run = cur(), tbl = $('hops');
+  const G = state.graph;
+  if (!G) { tbl.innerHTML = ''; return; }
+  const total = G.sports.length, focus = focusFlows();
+  const byTTL = new Map();
+  for (const n of G.nodes) {
+    if (n.kind === 'src') continue;
+    if (!byTTL.has(n.ttl)) byTTL.set(n.ttl, []);
+    byTTL.get(n.ttl).push(n);
+  }
+  const rows = [];
+  for (const ttl of [...byTTL.keys()].sort((a, b) => a - b)) {
+    const list = byTTL.get(ttl);
+    const ips = list.filter(n => n.ip).sort((a, b) => ipCmp(a.ip, b.ip));
+    const seeds = list.filter(n => !n.ip);
+    ips.forEach((n, j) => {
+      let note = '';
+      if (n.kind === 'dest') note = `destination · ${run.dest_reply || 'reply'}`;
+      else if (n.rate_limited) note = 'probably rate limiting';
+      if (j === 0 && ips.length > 1) note = [`ECMP ×${ips.length}`, note].filter(Boolean).join(' · ');
+      rows.push({ ids: [n.id], flows: n.flows, ttl: j === 0 ? ttl : '', ip: n.ip, nflows: `${n.flows.length}/${total}`, answered: `${n.received}/${n.sent}`, min: ms(n.rtt_min_ms), avg: ms(n.rtt_avg_ms), max: ms(n.rtt_max_ms), loss: pctOf(n), note, state: BUD[n.health] });
+    });
+    if (seeds.length) {
+      const rl = seeds.some(s => s.rate_limited);
+      const sent = seeds.reduce((a, s) => a + s.sent, 0);
+      rows.push({ ids: seeds.map(s => s.id), flows: seeds.flatMap(s => s.flows), ttl: ips.length ? '' : ttl, ip: 'no reply', nflows: `${seeds.length}/${total}`, answered: `0/${sent}`, min: '–', avg: '–', max: '–', loss: '100%', note: `${seeds.length} flow${seeds.length > 1 ? 's' : ''}${rl ? ' · probably rate limiting' : ''}`, state: rl ? 'warn' : 'off' });
+    }
+  }
+  tbl.innerHTML = `<caption style="caption-side:bottom;text-align:left;padding-top:8px;font-size:.8rem;color:var(--ink-soft)">RTT in ms. Flows = flows through the hop, of all ${total}. All flows combined${focus ? '; rows off the highlighted flows are faded' : ''}.</caption><thead><tr><th></th><th>TTL</th><th>Responder</th><th class="num">Flows</th><th class="num">Answered</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th><th class="num">Loss</th><th>Note</th></tr></thead><tbody></tbody>`;
+  const tb = tbl.querySelector('tbody');
+  rows.forEach((r, i) => {
+    const tr = document.createElement('tr');
+    if (r.ids.includes(state.sel)) tr.className = 'sel';
+    else if (focus && !r.flows.some(s => focus.has(s))) tr.className = 'faded';
+    tr.innerHTML = `<td></td><td class="num">${r.ttl}</td><td class="mono"></td><td class="num">${r.nflows}</td><td class="num">${r.answered}</td><td class="num">${r.min}</td><td class="num">${r.avg}</td><td class="num">${r.max}</td><td class="num">${r.loss}</td><td class="note"></td>`;
+    tr.children[2].textContent = r.ip;
+    tr.children[9].textContent = r.note;
+    bud(el('svg', { viewBox: '0 0 16 26', class: 'mini', 'aria-hidden': 'true' }, tr.children[0]), 8, 8, r.state, .8, 500 + i);
+    tr.addEventListener('click', () => { if (state.sel !== r.ids[0]) select(r.ids[0]); });
+    tb.appendChild(tr);
+  });
+}
+
+function renderDetails() {
+  const run = cur(), box = $('details');
+  if (!state.graph) { box.innerHTML = ''; return; }
+  const n = state.sel && state.graph.nodes.find(m => m.id === state.sel);
+  if (state.sel === '__droop') {
+    const last = Math.max(0, ...state.graph.nodes.filter(m => m.ip).map(m => m.ttl));
+    box.innerHTML = `<h3>${esc(run.dst)}</h3><div class="sub">destination, not reached</div>
+      <p class="say">No flow got a SYN-ACK or RST back. The last hop that answered was at TTL ${last}.</p>`;
+    return;
+  }
+  if (!n) { box.innerHTML = `<p class="hint">Pick a flower in the path or a row in the table to see its numbers.</p>`; return; }
+  const flowsTxt = `${n.flows.length} of ${totalFlows()} <span class="sub-inline">(sport ${n.flows.join(', ')})</span>`;
+  const lost = n.sent - n.received;
+  if (n.kind === 'src') {
+    box.innerHTML = `<h3>This probe</h3><div class="sub">${esc(run.src || '')}</div>
+      <dl><dt>Sends</dt><dd>${run.flows} flows × ${run.probes_per_hop ?? '?'} probes per hop</dd><dt>Mode</dt><dd>${run.mode === 'quick' ? 'Quick (adaptive)' : 'Fixed'}${run.stop_text ? `, stopped: ${esc(run.stop_text)}` : ''}</dd></dl>`;
+  } else if (n.kind === 'seed') {
+    box.innerHTML = `<h3>No reply</h3><div class="sub">TTL ${n.ttl} · flow ${flowsTxt}</div>
+      <dl><dt>Answered</dt><dd>0 of ${n.sent}</dd></dl>
+      <p class="say">${n.rate_limited ? 'Later hops on this flow answered, so this is probably ICMP rate limiting at this router, not a real drop.' : 'Nothing answered at this TTL. If later hops are also silent, the path may be broken here.'}</p>`;
+  } else {
+    box.innerHTML = `<h3>${esc(n.ip)}</h3><div class="sub">TTL ${n.ttls.join(', ')} · ${n.kind === 'dest' ? `destination · ${esc(run.dest_reply || 'reply')}` : 'router'}</div>
+      <dl>
+        <dt>Answered</dt><dd>${n.received} of ${n.sent} probes</dd>
+        <dt>Loss</dt><dd>${pctOf(n)}</dd>
+        <dt>RTT</dt><dd>${ms(n.rtt_min_ms)} / ${ms(n.rtt_avg_ms)} / ${ms(n.rtt_max_ms)} ms</dd>
+        <dt></dt><dd style="font-family:var(--f-body);font-size:.8rem;color:var(--ink-soft)">min / avg / max</dd>
+        <dt>Flows</dt><dd>${flowsTxt}</dd>
+      </dl>
+      ${lost && n.rate_limited ? `<p class="say">${lost} lost, but later hops answered, so this is probably ICMP rate limiting, not a real drop.</p>` : ''}
+      ${lost && !n.rate_limited ? `<p class="say">${lost} probe${lost > 1 ? 's' : ''} lost here and not explained by rate limiting. Worth watching.</p>` : ''}`;
+  }
+}
+
+function renderGuide() {
+  const sections = [
+    ['Nodes', '', [
+      [g => can(g, 30, 26, .7, 41), 'Watering can', 'This probe, where every path starts.'],
+      [g => blossom(g, 32, 24, { label: '3/4', health: 'ok', answered: 9, sent: 9, s: .95, seed: 71 }), 'Flower', 'A router that answered. The number = flows that went through it, of all flows (3/4); at higher counts just the first number. Hover for latency and loss.'],
+      [g => blossom(g, 32, 24, { label: '4/4', health: 'warn', answered: 10, sent: 12, s: .95, seed: 72 }), 'Petal colour', 'Health: pink = answered every probe, orange = some loss, red = lost half or more.'],
+      [g => blossom(g, 32, 24, { label: '2/4', health: 'loss', answered: 2, sent: 6, s: .95, seed: 73 }), 'Faint petals', 'The share of probes this router didn\'t answer.'],
+      [g => blossom(g, 32, 24, { label: '2/4', health: 'rl', answered: 4, sent: 6, rl: true, s: .95, seed: 74 }), 'Dashed orange petals', 'Lost probes, but later hops answered, so the router is probably rate limiting its ICMP replies. Usually harmless.'],
+      [g => seed(g, 32, 22, 1, 74), 'Seed', 'No reply at all at this TTL for one flow.'],
+      [g => bloom(g, 32, 15, .45, 75, { label: '4/4' }), 'Big flower', 'The destination answered (SYN-ACK = port open, RST = closed). The number = flows that reached it.'],
+      [g => droop(g, 18, 6, .55, 76), 'Drooping flower', 'No flow reached the destination.'],
+    ]],
+    ['Lines', '(colour describes the hop the line leads into; hover a line for its numbers)', [
+      [g => vine(g, [6, 24], [58, 24], { cls: 'v-ok', flows: 2, seed: 81 }), 'Green', 'Next hop answered every probe.'],
+      [g => vine(g, [6, 24], [58, 24], { cls: 'v-rl', flows: 2, seed: 82 }), 'Dashed orange', 'Next hop lost probes, but later hops are fine: probably ICMP rate limiting, not a real problem.'],
+      [g => vine(g, [6, 24], [58, 24], { cls: 'v-warn', flows: 2, seed: 83 }), 'Solid orange', 'Next hop lost under half its probes, not explained by rate limiting. Worth watching.'],
+      [g => vine(g, [6, 24], [58, 24], { cls: 'v-loss', flows: 2, seed: 84 }), 'Red', 'Next hop lost half or more of its probes.'],
+      [g => vine(g, [6, 24], [58, 24], { cls: 'v-off', flows: 2, seed: 85 }), 'Grey dotted', 'Leads to a hop that never answered.'],
+      [g => { vine(g, [6, 15], [58, 15], { share: .75, seed: 86 }); text(g, 32, 9, '75%', 'lbl-share'); vine(g, [6, 37], [58, 37], { share: .25, seed: 87 }); text(g, 32, 31, '25%', 'lbl-share'); }, 'Thickness and %', 'Thicker = more of the previous router\'s flows took this link. Point at a line to see its share, e.g. 75% where a router splits traffic (ECMP), 100% where all flows went the same way.'],
+    ]],
+    ['Timeline buds', '(one per run)', [
+      [g => bud(g, 32, 12, 'ok', 1.4, 91), 'Green', 'Destination reached, nothing unusual.'],
+      [g => bud(g, 32, 12, 'warn', 1.4, 92), 'Orange', 'Reached, but some flows failed, the hop count changed, or there was unexplained loss.'],
+      [g => bud(g, 32, 12, 'loss', 1.4, 93), 'Red', 'Destination not reached by any flow.'],
+      [g => bud(g, 32, 12, 'off', 1.4, 94), 'Grey', "Probe offline: its own network was down, nothing was sent. Not a path problem."],
+    ]],
+  ];
+  const body = $('guide-body');
+  body.innerHTML = '';
+  for (const [title, note, items] of sections) {
+    const sec = document.createElement('section');
+    sec.innerHTML = `<h3>${esc(title)} <span>${esc(note)}</span></h3><div class="guide-grid"></div>`;
+    const grid = sec.querySelector('.guide-grid');
+    for (const [draw, name, textStr] of items) {
+      const item = document.createElement('div');
+      item.className = 'gi';
+      const svg = el('svg', { viewBox: '0 0 64 48', 'aria-hidden': 'true' }, item);
+      draw(el('g', {}, svg));
+      item.insertAdjacentHTML('beforeend', `<div><b>${esc(name)}</b><span>${esc(textStr)}</span></div>`);
+      grid.appendChild(item);
+    }
+    body.appendChild(sec);
+  }
+  // Remember open/closed per browser; works without storage too.
+  const guide = $('guide');
+  $('howto').addEventListener('click', e => {
+    e.preventDefault();
+    guide.open = true;
+    guide.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  });
+  try { if (localStorage.getItem('pathprobe-guide') === 'closed') guide.open = false; } catch (e) { /* no storage */ }
+  guide.addEventListener('toggle', () => {
+    try { localStorage.setItem('pathprobe-guide', guide.open ? 'open' : 'closed'); } catch (e) { /* no storage */ }
+  });
+}
+
+// init() is called at the end of targets.js, once every script is loaded.

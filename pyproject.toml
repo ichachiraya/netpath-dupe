@@ -14,16 +14,25 @@ dependencies = [
     "alembic>=1.13",
 ]
 
+[project.optional-dependencies]
+# The UI/API server (server/). The probe itself never needs these.
+server = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
 [project.scripts]
 pathprobe = "probe.__main__:main"
 pathprobe-scheduler = "probe.scheduler:main"
+pathprobe-server = "server.app:main"
 
 [tool.setuptools.packages.find]
-include = ["probe*"]
+include = ["probe*", "server*"]
 
 [tool.setuptools.package-data]
 # Alembic migration scripts (not a Python package, so list them explicitly).
 "probe.storage" = ["alembic/*", "alembic/versions/*"]
+"server" = ["static/*", "README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

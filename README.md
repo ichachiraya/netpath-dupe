@@ -1,4 +1,8 @@
-# pathprobe
+# pathprobe (cute-netpath)
+
+The web UI is called **cute-netpath**; the tool, its commands
+(`pathprobe`, `pathprobe-scheduler`, `pathprobe-server`), package,
+services and paths keep the name pathprobe.
 
 Multi-flow TCP SYN traceroute. Sends SYN probes to a destination port
 at increasing TTLs, across several flows with different source ports,
@@ -9,9 +13,10 @@ like ICMP rate limiting rather than a real drop (see `probe/stats.py`).
 
 Phase 1: the `pathprobe` CLI. Phase 2 (deployed, one redeploy
 pending): result storage (`--db`), `pathprobe-scheduler` and its
-systemd service (`deploy/`).
-Everything else in the tree (`server/`, `probe/uploader.py`) is a stub
-for later phases -- see the docstring/comments in each for what's planned.
+systemd service (`deploy/`). UI: `pathprobe-server` shows stored runs
+in a browser (read-only; see [server/README.md](server/README.md)).
+Phase 3 ingest (`POST /v1/traces`) and `probe/uploader.py` (Phase 4)
+are still stubs -- see the docstring/comments in each for what's planned.
 
 ## Status
 
@@ -148,6 +153,24 @@ The service runs as the unprivileged `pathprobe` user with only
 `CAP_NET_RAW`, heavily sandboxed, and stores results in
 `/var/lib/pathprobe/pathprobe.db`. Design, upgrade and uninstall:
 [`deploy/README.md`](deploy/README.md).
+
+## Web UI
+
+```sh
+pip install -e ".[server]"
+pathprobe-server --db sqlite:///data/pathprobe.db   # http://127.0.0.1:8080
+```
+
+Two tabs. **Targets**: add, edit and turn off targets (with
+`--allow-edits`); a new target runs right away, then on its interval, no
+restart. **Runs**, one screen per target: a timeline of recent runs (one bud per run:
+green ok, orange warning, red not reached, grey probe offline), the
+merged path drawn left to right (one flower per router: the number in
+its centre = flows through it, petal colour = health, faint petals =
+share of probes lost, dashed orange = probably ICMP rate limiting;
+seed = no reply; line thickness and hover % = how traffic splits; click
+a hop to highlight its flows), a per-hop table and a details panel. Read-only, no
+auth, localhost by default. Details: [server/README.md](server/README.md).
 
 ## Saving results
 

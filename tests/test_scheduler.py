@@ -159,7 +159,7 @@ def test_summary_line(caplog):
     s, _, _, _ = make(targets=(T1,), run_seconds=4.0)
     with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
         s.run(once=True)
-    assert "target=192.0.2.1:443 run_id=1 reached=yes hops=3 duration=4.0s" in caplog.text
+    assert "target=192.0.2.1:443 run_id=1 reached=yes hops=3 flows=1 duration=4.0s" in caplog.text
 
 
 def test_local_network_down_logs_one_line_and_saves_run(caplog):
@@ -268,9 +268,8 @@ def test_target_takes_several_values():
     assert args.target == [Target("a", 443), Target("b", 80), Target("c", 22)]
 
 
-def test_parse_args_requires_target():
-    with pytest.raises(SystemExit):
-        parse_args([])
+def test_target_is_optional_managed_mode():
+    assert parse_args([]).target is None
 
 
 def test_interval_minimum():
@@ -352,3 +351,274 @@ def test_sigterm_stops_loop_and_exits_cleanly(monkeypatch, tmp_path, caplog):
     assert seen == ["192.0.2.1"]
     assert "received SIGTERM" in caplog.text
     assert "stopped after 1 cycle(s)" in caplog.text
+
+
+# ---------------- managed mode (targets table) ----------------
+
+@pytest.fixture
+def db(tmp_path):
+    s = open_store(f"sqlite:///{tmp_path / 'managed.db'}")
+    yield s
+    s.close()
+
+
+def make_managed(store, run_seconds=10.0, interval=300.0, max_runs=6, on_wait=None, seed=1, on_run=None):
+    clock = FakeClock()
+    calls, waits = [], []
+    holder = {}
+
+    def runner(target, sport_base):
+        calls.append((target.host, target.port, clock.now))
+        clock.now += run_seconds
+        if on_run:
+            on_run(len(calls))
+        if len(calls) >= max_runs:  # an overloaded loop never waits, so stop here too
+            holder["s"].stop()
+        return _result(Target(target.host, target.port), sport_base)
+
+    def wait(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+        if on_wait:
+            on_wait(clock.now)
+        if holder["s"].cycles >= max_runs:
+            holder["s"].stop()
+        return holder["s"].stop_event.is_set()
+
+    s = sched.ManagedScheduler(runner, store, interval, flows=3, clock=clock, wait=wait, rng=random.Random(seed))
+    holder["s"] = s
+    return s, calls, waits, clock
+
+
+def test_managed_new_targets_run_at_once_then_on_their_own_interval(db):
+    db.add_target("192.0.2.1", 443)                 # default 300 s
+    db.add_target("192.0.2.2", 80, interval_s=120)
+    s, calls, waits, clock = make_managed(db, max_runs=6)
+    s.run()
+    hosts = [h for h, _, _ in calls]
+    assert hosts[:2] == ["192.0.2.1", "192.0.2.2"]  # both due at start, table order
+    starts = {}
+    for h, _, t in calls:
+        starts.setdefault(h, []).append(t)
+    fast = starts["192.0.2.2"]
+    assert len(fast) >= 3 and len(starts["192.0.2.1"]) >= 1
+    for a, b in zip(fast, fast[1:]):
+        assert 120 * (1 - JITTER) - 1e-9 <= b - a <= 120 * (1 + JITTER) + RELOAD + 1e-9
+    assert all(w <= sched.RELOAD_EVERY for w in waits)  # never sleeps past a table re-read
+
+
+RELOAD = 0  # due times are hit exactly with the fake clock
+
+
+def test_managed_does_not_save_a_target_deleted_during_its_run(db):
+    t1 = db.add_target("192.0.2.1", 443)
+    db.add_target("192.0.2.2", 443)
+
+    def on_run(n):
+        if n == 1:  # deleted in the UI while its first run is in progress
+            db.delete_target(t1["id"])
+
+    s, calls, _, _ = make_managed(db, max_runs=2, on_run=on_run)
+    s.run()
+    assert [h for h, _, _ in calls] == ["192.0.2.1", "192.0.2.2"]
+    assert [r["dst_input"] for r in db.list_runs()] == ["192.0.2.2"]
+
+
+def test_managed_picks_up_added_and_disabled_targets(db):
+    t1 = db.add_target("192.0.2.1", 443)
+    added = {}
+
+    def on_wait(now):
+        if now > 1100 and "t2" not in added:
+            added["t2"] = db.add_target("192.0.2.2", 443)
+            db.update_target(t1["id"], enabled=False)
+
+    s, calls, waits, clock = make_managed(db, max_runs=3, on_wait=on_wait)
+    s.run()
+    hosts = [h for h, _, _ in calls]
+    assert hosts[0] == "192.0.2.1"
+    assert "192.0.2.2" in hosts
+    assert hosts[hosts.index("192.0.2.2"):].count("192.0.2.1") == 0  # disabled: never again
+    t2_start = next(t for h, _, t in calls if h == "192.0.2.2")
+    assert t2_start - 1100 <= sched.RELOAD_EVERY  # picked up within seconds
+
+
+def test_managed_new_target_runs_next_even_when_others_are_overdue(db):
+    for i in range(1, 4):
+        db.add_target(f"192.0.2.{i}", 443, interval_s=60)
+    added = {}
+
+    def runner_hook(n_calls):
+        if n_calls == 4 and not added:  # all three ran once, all overdue again
+            added["t"] = db.add_target("198.51.100.1", 443)
+
+    # 3 targets x 50 s per 60 s interval: permanently overloaded.
+    s, calls, _, _ = make_managed(db, run_seconds=50.0, interval=60.0, max_runs=7, on_run=runner_hook)
+    s.run()
+    hosts = [h for h, _, _ in calls]
+    assert hosts.index("198.51.100.1") == 4  # straight after the run in progress
+
+
+def test_managed_once_runs_each_enabled_target_once(db):
+    db.add_target("192.0.2.1", 443)
+    db.add_target("192.0.2.2", 443)
+    off = db.add_target("192.0.2.3", 443)
+    db.update_target(off["id"], enabled=False)
+    s, calls, waits, _ = make_managed(db)
+    s.run(once=True)
+    assert [h for h, _, _ in calls] == ["192.0.2.1", "192.0.2.2"] and waits == []
+
+
+def test_managed_empty_table_waits_and_retries(db):
+    s, calls, waits, _ = make_managed(db, max_runs=0)
+    s.run()
+    assert calls == [] and waits == [sched.RELOAD_EVERY]
+
+
+def test_managed_overload_is_logged_but_nothing_skipped(db, caplog):
+    for i in range(1, 5):
+        db.add_target(f"192.0.2.{i}", 443, interval_s=60)
+    # 4 targets x 50 s each = 200 s of work per 60 s interval.
+    s, calls, _, _ = make_managed(db, run_seconds=50.0, interval=60.0, max_runs=12)
+    with caplog.at_level(logging.WARNING, logger="pathprobe.scheduler"):
+        s.run()
+    warnings = [r.message for r in caplog.records if "overloaded" in r.message]
+    assert len(warnings) == 1  # rate limited to one per 10 min
+    counts = {h: 0 for h in ("192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4")}
+    for h, _, _ in calls:
+        counts[h] += 1
+    assert min(counts.values()) >= 2  # late, but every target keeps running
+
+
+def test_seed_targets_only_into_an_empty_table(db, caplog):
+    with caplog.at_level(logging.WARNING, logger="pathprobe.scheduler"):
+        n = sched.seed_targets(db, "1.1.1.1:443 8.8.8.8:443 127.0.0.1:443 nonsense 1.1.1.1:443")
+    assert n == 2
+    assert [(t["host"], t["port"]) for t in db.list_targets()] == [("1.1.1.1", 443), ("8.8.8.8", 443)]
+    assert "127.0.0.1" in caplog.text and "nonsense" in caplog.text
+    assert sched.seed_targets(db, "9.9.9.9:443") == 0  # not empty any more: env ignored
+    assert sched.seed_targets(db, None) == 0
+
+
+def test_main_managed_seeds_from_env_and_runs_once(monkeypatch, tmp_path, caplog):
+    url = f"sqlite:///{tmp_path / 'm.db'}"
+    monkeypatch.setattr(sched, "require_raw_sockets", lambda prog: None)
+    monkeypatch.setattr(sched.signal, "signal", lambda *a: None)
+    seen = []
+    monkeypatch.setattr(sched, "run_once", lambda host, port, options, sport_base: (
+        seen.append((host, port)) or _result(Target(host, port), sport_base)))
+    env = {"PATHPROBE_DB_URL": url, "PATHPROBE_TARGETS": "192.0.2.1:443 192.0.2.2:80"}
+    with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
+        sched.main(["--once"], environ=env)
+    assert seen == [("192.0.2.1", 443), ("192.0.2.2", 80)]
+    assert "seeded 2 target(s)" in caplog.text and "stopped after 2 run(s)" in caplog.text
+
+
+# --- Phase 2: modes, block detection / back-off, retention --------------------
+
+def test_options_for_quick_and_backoff():
+    base = sched.ProbeOptions(flows=3, max_pps=20.0)
+    assert sched.options_for(base, Target("h", 443)) is base  # fixed mode: --flows
+    q = sched.options_for(base, Target("h", 443, mode="quick", max_flows=8))
+    assert (q.adaptive, q.flows, q.step, q.max_flows, q.budget_s, q.max_pps) == (True, 4, 4, 8, 60.0, 20.0)
+    b = sched.options_for(base, Target("h", 443, mode="quick", backed_off=True))
+    assert (b.adaptive, b.flows, b.max_flows) == (True, 2, 2)
+
+
+def test_managed_targets_carry_mode_and_reserve_16_ports(db):
+    db.add_target("192.0.2.1", 443, max_flows=8)
+    seen = []
+
+    def on_run(n):
+        pass
+
+    s, calls, _, _ = make_managed(db, max_runs=1)
+    real = s.runner
+    s.runner = lambda t, base: (seen.append((t, base)), real(t, base))[1]
+    s.run()
+    t, base = seen[0]
+    assert (t.mode, t.max_flows, t.backed_off) == ("quick", 8, False)
+    assert s.sports.recent[0] == range(base, base + 16)
+    assert 10000 <= base and base + 15 <= 19999
+
+
+def test_managed_marks_possibly_blocked_and_backs_off(db, caplog):
+    db.add_target("192.0.2.1", 443)
+    t = Target("192.0.2.1", 443)
+    for _ in range(3):
+        db.save_result(_result(t, 10000, hops=3, reached=True))  # destination answered at TTL 3
+    seen = []
+    clock = FakeClock()
+    holder = {}
+
+    def runner(target, sport_base):
+        seen.append((target.backed_off, clock.now))
+        clock.now += 10
+        n = len(seen)
+        if n >= 4:
+            holder["s"].stop()
+        # Runs 1-2: routers up to TTL 2 answer, the destination doesn't.
+        return _result(target, sport_base, hops=2, reached=n >= 3)
+
+    def wait(seconds):
+        clock.now += seconds
+        return holder["s"].stop_event.is_set()
+
+    s = sched.ManagedScheduler(runner, db, 300.0, flows=3, clock=clock, wait=wait, rng=random.Random(1))
+    holder["s"] = s
+    with caplog.at_level(logging.INFO, logger="pathprobe.scheduler"):
+        s.run()
+    statuses = [r["probe_status"] for r in db.list_runs(limit=10)][:4]
+    assert statuses == ["ok", "ok", "possibly_blocked", "possibly_blocked"]
+    assert [b for b, _ in seen] == [False, True, True, False]
+    gaps = [b - a for (_, a), (_, b) in zip(seen, seen[1:])]
+    assert 600 * (1 - JITTER) <= gaps[0] <= 600 * (1 + JITTER) + 10   # doubled after 1 blocked run
+    assert 1200 * (1 - JITTER) <= gaps[1] <= 1200 * (1 + JITTER) + 10  # 4x after 2
+    assert "possibly blocked" in caplog.text and "no longer looks blocked" in caplog.text
+    saved = db.get_run(db.list_runs(limit=10)[2]["id"])["result"]
+    assert saved["backed_off"] is True and "service is down" in saved["probe_status_reason"]
+
+
+def test_managed_reads_the_backoff_streak_after_a_restart(db):
+    db.add_target("192.0.2.1", 443)
+    r = _result(Target("192.0.2.1", 443), 10000, reached=False)
+    r.probe_status = "possibly_blocked"
+    db.save_result(r)
+    s, _, _, _ = make_managed(db, max_runs=1)
+    s.load_targets()
+    assert s.blocked[("192.0.2.1", 443)] == 1
+    assert s.interval_of(s.load_targets()[0]) == 600
+
+
+def test_retention_prunes_at_start_then_hourly():
+    calls = []
+
+    class Store(FakeStore):
+        def prune_runs(self, thin_before, delete_before, thin_from=None):
+            calls.append((thin_before, delete_before, thin_from))
+            return {"deleted": 0, "thinned": 0}
+
+    import datetime as dt
+    utc = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc)
+    clock = FakeClock()
+    s = Scheduler([T1], lambda t, b: _result(t, b), Store(), 300.0, flows=3, clock=clock, wait=lambda _: True,
+                  retention=sched.Retention(7, 90), utcnow=lambda: utc)
+    s.maybe_prune()
+    s.maybe_prune()            # within the hour: skipped
+    clock.now += sched.PRUNE_EVERY
+    s.maybe_prune()
+    assert len(calls) == 2
+    assert calls[0] == (utc - dt.timedelta(days=7), utc - dt.timedelta(days=90), None)
+    assert calls[1][2] == utc - dt.timedelta(days=9)  # later passes only thin the newest slice
+    off = Scheduler([T1], None, Store(), 300.0, flows=3, retention=sched.Retention(7, 0))
+    off.maybe_prune()
+    assert len(calls) == 2  # keep_days 0 = keep everything
+
+
+def test_parse_args_retention_and_pps_from_env():
+    a = parse_args([], {"PATHPROBE_KEEP_FULL_DAYS": "3", "PATHPROBE_KEEP_DAYS": "30", "PATHPROBE_MAX_PPS_PER_DST": "10"})
+    assert (a.keep_full_days, a.keep_days, a.max_pps) == (3, 30, 10.0)
+    a = parse_args(["--keep-days", "0", "--max-pps", "5"], {"PATHPROBE_MAX_PPS_PER_DST": "10"})
+    assert (a.keep_full_days, a.keep_days, a.max_pps) == (7, 0, 5.0)
+    with pytest.raises(SystemExit):
+        parse_args(["--keep-full-days", "10", "--keep-days", "5"], {})

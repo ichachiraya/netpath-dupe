@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from probe.storage.base import ResultStore, StorageError
+from probe.storage.base import DuplicateTargetError, ResultStore, StorageError
 
-__all__ = ["ResultStore", "StorageError", "open_store"]
+__all__ = ["DuplicateTargetError", "ResultStore", "StorageError", "check_schema", "open_store"]
 
 # URL scheme (before any "+driver") -> backend.
 _SQL_SCHEMES = {"sqlite", "postgresql"}
@@ -48,6 +48,31 @@ def open_store(url: str, migrate: bool = True) -> ResultStore:
             store.close()
             raise StorageError(f"cannot open storage: {_redact(str(exc), url)}") from exc
     return store
+
+
+def check_schema(store: ResultStore) -> None:
+    """Raise StorageError unless the store's schema is up to date.
+
+    For readers that open with migrate=False (e.g. pathprobe-server), so
+    an old database gives a clear message instead of failing on the
+    first query. Never changes the database.
+    """
+    engine = getattr(store, "engine", None)
+    if engine is None:  # not a SQL backend: nothing to check
+        return
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from probe.storage import migrations
+
+    try:
+        current = migrations.is_current(engine)
+    except SQLAlchemyError as exc:
+        raise StorageError(f"cannot read storage schema: {_redact(str(exc), engine.url.render_as_string(hide_password=False))}") from exc
+    if not current:
+        raise StorageError(
+            "database schema is older than this pathprobe version; upgrade it once "
+            "(open it with pathprobe or pathprobe-scheduler, or pathprobe-server --migrate)"
+        )
 
 
 def _redact(message: str, url: str) -> str:

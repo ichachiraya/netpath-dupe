@@ -38,6 +38,15 @@ def downgrade(engine: Engine, revision: str) -> None:
         command.downgrade(_config(engine, conn), revision)
 
 
+def is_current(engine: Engine) -> bool:
+    """True if the database is at the latest revision. Read-only."""
+    from alembic.script import ScriptDirectory
+
+    heads = set(ScriptDirectory(SCRIPT_LOCATION).get_heads())
+    with engine.connect() as conn:
+        return set(MigrationContext.configure(conn).get_current_heads()) == heads
+
+
 def schema_diff(url: str) -> List[tuple]:
     """Differences between the migrated database at url and schema.py
     (empty list = migrations and table definitions agree)."""
