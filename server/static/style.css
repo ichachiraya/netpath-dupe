@@ -13,6 +13,7 @@
   --faded: #D9C2C9;
   --pollen: #F3C53A;
   --leaf: #5FA052;
+  --line-plain: #93BF8A;  /* healthy links in "Plain" lines: quieter than the flowers */
   --ok: #7BC26C;   --ok-tint: #E7F4E2;   --ok-text: #2F6B27;
   --warn: #E89E1B; --warn-tint: #FCF0D6; --warn-text: #8A5600;
   --loss: #D8493B; --loss-tint: #FADFDB; --loss-text: #A12A1E;
@@ -183,6 +184,30 @@ td .mini { width: 14px; height: 22px; display: block; }
 /* Path labels sit on a white box (labelText in app.js), so lines pass under them. */
 .lbl-bg { fill: var(--card); opacity: .92; }
 .link.hl .v-ink { stroke-width: 2; }
+/* Path links (draw.js link): one stroke; ink casing only when highlighted. */
+.link { cursor: pointer; }
+.link .casing { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
+.link.hl .casing { opacity: 1; }
+.link .body { stroke-linejoin: round; }
+#path.plain .link .body.v-ok { stroke: var(--line-plain); }
+#path.plain .link.hl .body.v-ok { stroke: var(--leaf); }
+.lbl-link { font-family: var(--f-mono); font-size: 9px; fill: var(--ink-soft); }
+.link-labels { pointer-events: none; }
+.grp-badge { fill: var(--pollen); stroke: var(--ink); stroke-width: 1.5; }
+.path-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: .85rem; margin: 2px 0 6px; }
+.tools-l { font-weight: 700; }
+.tools-c { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.seg-s { display: inline-flex; border: 1.5px solid var(--ink); border-radius: 6px; overflow: hidden; }
+.seg-s button { font: 700 .82rem var(--f-body); padding: 2px 10px; border: 0; background: var(--card); color: var(--ink); cursor: pointer; }
+.seg-s button[aria-pressed="true"] { background: var(--ink); color: var(--card); }
+.seg-s button:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+.stepper { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: .85rem; border-top: 1px dashed var(--line); padding-top: 8px; margin-top: 6px; }
+.stepper:empty { display: none; }
+.stepper .route { color: var(--ink-soft); font-size: .78rem; min-width: 0; overflow-wrap: anywhere; }
+.btn-s { font: 700 .8rem var(--f-body); border: 1.5px solid var(--ink); background: var(--card); color: var(--ink); border-radius: 6px; padding: 1px 8px; cursor: pointer; }
+.btn-s:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.path-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 4px 0 0; font-size: .82rem; color: var(--ink-soft); }
+.path-legend .sw { display: inline-block; width: 24px; height: 5px; border-radius: 3px; margin-left: 6px; }
 .plus-bg { fill: var(--card); stroke: var(--ink-soft); stroke-width: 1.2; }
 .plus { stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; }
 .dot { fill: var(--ink); }
@@ -307,3 +332,4 @@ input[aria-invalid="true"] { border-color: var(--loss); background: var(--loss-t
 
 .view { display: grid; gap: 16px; }
 .disc-failed { color: var(--loss-text); } .disc-running, .disc-queued { color: var(--warn-text); }
+.mono { font-family: var(--f-mono); }

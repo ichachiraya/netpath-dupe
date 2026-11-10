@@ -13,7 +13,8 @@
      seed    hop that never answered (timeout)
      bloom   destination reached        droop  destination not reached
      pot     probe offline              bud    timeline cell
-     can     the probe itself           vine   link between hops
+     can     the probe itself           vine   hand-drawn link (guide)
+     link    link between hops          bouquet  folded routers of a wide hop
 */
 const NS = 'http://www.w3.org/2000/svg';
 function el(tag, attrs, parent) {
@@ -183,6 +184,37 @@ function vine(g, a, b, { flows = 1, share = null, cls = 'v-ok', leaf = false, se
     inked(g, closedPath(petalPts(p[0], p[1], th, 0, 9, 4.5, r, .3)), 'f-leaf');
   }
   return d;
+}
+// A link between two hops, like a metro map: a short flat start, a
+// straight diagonal and a flat end, with small rounded corners. Straight
+// lines that cross meet at a clear angle, so each is easy to follow.
+function metroPath(p0, p1) {
+  const f1 = v => v.toFixed(1);
+  const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+  if (Math.abs(dy) < 1 || dx <= 0) return `M${f1(p0[0])} ${f1(p0[1])} L${f1(p1[0])} ${f1(p1[1])}`;
+  const s = Math.min(22, dx * .18);
+  const a = [p0[0] + s, p0[1]], b = [p1[0] - s, p1[1]];
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]), ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
+  const r = Math.min(10, s * .8, len / 3);
+  return `M${f1(p0[0])} ${f1(p0[1])} L${f1(a[0] - r)} ${f1(a[1])} Q${f1(a[0])} ${f1(a[1])} ${f1(a[0] + ux * r)} ${f1(a[1] + uy * r)}`
+    + ` L${f1(b[0] - ux * r)} ${f1(b[1] - uy * r)} Q${f1(b[0])} ${f1(b[1])} ${f1(b[0] + r)} ${f1(b[1])} L${f1(p1[0])} ${f1(p1[1])}`;
+}
+// One stroke per link (health class sets the colour); an ink casing
+// under it shows only when the link is highlighted (.link.hl).
+function link(g, p0, p1, { cls = 'v-ok', width = 3.5, style, opacity } = {}) {
+  const d = metroPath(p0, p1);
+  el('path', { d, class: 'casing', 'stroke-width': width + 2.6 }, g);
+  const attrs = { d, class: `vine ${cls} body`, 'stroke-width': width };
+  if (style) attrs.style = style;
+  if (opacity != null) attrs.opacity = opacity;
+  el('path', attrs, g);
+  return d;
+}
+// A wide hop's folded routers: three small flowers and a "+N" badge.
+function bouquet(g, x, y, { count = 0, health = 'ok', seed: sd = 1 } = {}) {
+  for (const [dx, dy, k] of [[-13, -5, 1], [13, -5, 2], [0, 10, 3]]) blossom(g, x + dx, y + dy, { label: '', health, s: .5, seed: sd + k });
+  el('circle', { cx: x, cy: y + 1, r: 11, class: 'grp-badge' }, g);
+  el('text', { x, y: y + 5, 'text-anchor': 'middle', class: 'count' }, g).textContent = `+${count}`;
 }
 function text(g, x, y, str, cls = 'lbl', anchor = 'middle') {
   const t = el('text', { x, y, 'text-anchor': anchor, class: cls }, g);

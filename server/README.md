@@ -135,6 +135,20 @@ counts are split. Decisions: `docs/multipath-design.md`.
 - Clicking a hop highlights the links of the flows through it and dims
   the rest (also fades unrelated table rows); click it again or "Show
   all" to clear. This replaced the per-sport dropdown.
+- Readability with many flows (2026-11-10, from the "Readable Paths"
+  prototype the user approved): links are one stroke drawn like a metro
+  map (flat start, straight diagonal, flat end; `draw.js` `link` /
+  `metroPath`), attached along each flower's side in the order of their
+  far ends; pointing at a line or hop traces its flows end to end
+  (click keeps it; "Follow a flow" arrows below the path step through
+  flows one by one). Columns are packed around the middle; routers with
+  1/8 of the flows or fewer are drawn small; a hop with more than 6
+  routers keeps its 3 busiest and folds the rest into a "+N more
+  routers" bouquet (click to open; only that column grows). Lines
+  switch: **Plain** (default, every healthy link the same soft green)
+  or **Show traffic** (darker green = more of all flows); "% and latency
+  on lines" puts "38% · +1.3 ms" on links where it fits (busiest first,
+  never over a flower or name). Both choices are remembered per browser.
 - Status words where they apply: "possibly blocked" (timeline label and
   summary, with the reason), "stopped early" (Quick hit its time budget
   or flow cap), "backed off".

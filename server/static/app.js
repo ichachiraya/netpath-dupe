@@ -9,7 +9,12 @@ const state = {
   runs: [], idx: null,        // timeline entries, oldest first
   graph: null,                // /graph of the selected run (all flows)
   sel: null,                  // selected node id; its flows are highlighted
+  pin: null,                  // { flows, label, step? }: a clicked link or the flow stepper
   expanded: new Set(),        // merged "no reply" seeds shown per flow
+  openCols: new Set(),        // TTLs whose grouped routers the viewer opened
+  lineMode: 'plain',          // 'plain' or 'traffic' (darkness = share of all flows)
+  lineLabels: true,           // "% · +ms" on the lines
+  drawn: null,                // what renderPath drew, for hover highlighting
 };
 const $ = id => document.getElementById(id);
 const cur = () => state.runs[state.idx];
@@ -78,6 +83,7 @@ function targetLabel(t) {
 
 async function init() {
   flower(el('g', {}, $('logo')), 19, 19, { n: 5, s: .95, seed: 5 });
+  loadLinePrefs();
   renderGuide();
   window.addEventListener('hashchange', route);
   $('target').addEventListener('change', () => { state.tk = $('target').value; state.idx = null; renderDelRuns(); loadRuns(); });
@@ -237,7 +243,7 @@ async function refresh() {
 }
 
 async function selectRun(i) {
-  state.idx = i; state.sel = null; state.graph = null; state.expanded = new Set();
+  state.idx = i; state.sel = null; state.pin = null; state.graph = null; state.expanded = new Set(); state.openCols = new Set();
   renderTimeline();
   renderMeta();
   const run = cur();
@@ -253,25 +259,75 @@ async function selectRun(i) {
   renderRun(true);
 }
 
-// Flows through the selected node, or null = no selection / the probe
-// itself (every flow starts there, so nothing to highlight).
+// What's highlighted: a pinned set (a clicked link, or the flow stepper),
+// else the flows through the selected node; null = nothing (selecting the
+// probe itself highlights nothing: every flow starts there).
 function focusFlows() {
-  if (!state.graph || !state.sel) return null;
+  if (!state.graph) return null;
+  if (state.pin) return state.pin.flows;
+  if (!state.sel) return null;
   if (state.sel === '__droop') return new Set(state.graph.sports);
   const n = view().nodes.find(m => m.id === state.sel);
   return n && n.kind !== 'src' ? new Set(n.flows) : null;
 }
+const totalFlows = () => (state.graph ? state.graph.sports.length : 0);
+// "x/y" in a flower centre if it fits, else just x (x/y is in the hover).
+const countLabel = (x, y) => (x < 10 && y < 10 ? `${x}/${y}` : String(x));
 
-// The graph as drawn: the API graph with merged "no reply" seeds that
-// are expanded replaced by one seed per flow (their members). Links
-// touching an expanded seed are split per flow.
+// Wide hops: a TTL with more than GROUP_OVER routers keeps its GROUP_KEEP
+// busiest and folds the rest into one "group" node (a bouquet), unless
+// the viewer opened that TTL. Links into and out of the folded routers
+// merge; their x of y is recounted against the group.
+const GROUP_OVER = 6, GROUP_KEEP = 3;
+const HEALTH_RANK = { ok: 0, off: 1, rl: 1, warn: 2, loss: 3 };
+function fold(G, open = new Set()) {
+  const cols = new Map();
+  for (const n of G.nodes) if (n.kind === 'hop') { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
+  const into = new Map(), groups = new Map();
+  for (const [ttl, list] of cols) {
+    if (list.length <= GROUP_OVER || open.has(ttl)) continue;
+    const rest = list.slice().sort((a, b) => b.flows.length - a.flows.length || ipCmp(a.ip, b.ip)).slice(GROUP_KEEP);
+    const g = {
+      id: `group@${ttl}`, kind: 'group', ttl, ttls: [ttl], ip: null, members: rest, rate_limited: false,
+      flows: [...new Set(rest.flatMap(n => n.flows))],
+      health: rest.reduce((w, n) => (HEALTH_RANK[n.health] > HEALTH_RANK[w] ? n.health : w), 'ok'),
+      sent: rest.reduce((a, n) => a + n.sent, 0), received: rest.reduce((a, n) => a + n.received, 0),
+    };
+    rest.forEach(n => into.set(n.id, g.id));
+    groups.set(g.id, g);
+  }
+  if (!groups.size) return { graph: G, groups };
+  const nodes = G.nodes.filter(n => !into.has(n.id)).concat([...groups.values()]);
+  const nb = new Map(nodes.map(n => [n.id, n]));
+  const edges = new Map();
+  for (const e of G.edges) {
+    const a = into.get(e.src) || e.src, b = into.get(e.dst) || e.dst, k = `${a}>${b}`;
+    if (a === e.src && b === e.dst) { edges.set(k, e); continue; }
+    if (!edges.has(k)) edges.set(k, { src: a, dst: b, flows: [], silent: e.silent, merged: true });
+    const m = edges.get(k);
+    for (const s of e.flows) if (!m.flows.includes(s)) m.flows.push(s);
+  }
+  for (const e of edges.values()) {
+    if (!e.merged) continue;
+    const from = nb.get(e.src);
+    e.crossed = e.flows.length;
+    e.reached = from.kind === 'src' ? G.share_flows : from.flows.length;
+    e.share = G.share_flows && e.reached ? Math.min(1, e.crossed / e.reached) : null;
+  }
+  return { graph: { ...G, nodes, edges: [...edges.values()] }, groups };
+}
+
+// The graph as drawn: wide hops folded (unless opened), and merged
+// "no reply" seeds that are expanded replaced by one seed per flow
+// (their members), with links touching them split per flow.
 function view() {
-  const G = state.graph;
-  if (!G || !state.expanded.size) return G;
+  if (!state.graph) return null;
+  const G = fold(state.graph, state.openCols).graph;
+  if (!state.expanded.size) return G;
   const memberOf = new Map();  // `${seedId}|${sport}` -> member node
   const nodes = [];
   for (const n of G.nodes) {
-    if (!(n.members && state.expanded.has(n.id))) { nodes.push(n); continue; }
+    if (!(n.kind === 'seed' && n.members && state.expanded.has(n.id))) { nodes.push(n); continue; }
     for (const m of n.members) {
       const node = { id: m.id, kind: 'seed', ip: null, ttl: n.ttl, ttls: n.ttls, flows: m.flows, sent: m.sent,
         received: 0, rate_limited: m.rate_limited, health: m.rate_limited ? 'rl' : 'off', group: n.id };
@@ -302,7 +358,7 @@ function view() {
   }
   return { ...G, nodes, edges };
 }
-const isMerged = n => n && n.members && n.members.length > 1;
+const isMerged = n => n && n.kind === 'seed' && n.members && n.members.length > 1;
 function setExpanded(ids, on) {
   for (const id of ids) on ? state.expanded.add(id) : state.expanded.delete(id);
   const sel = state.graph.nodes.find(n => n.id === state.sel) || view().nodes.find(n => n.id === state.sel);
@@ -314,9 +370,12 @@ function setExpanded(ids, on) {
   }
   redrawPath();
 }
-const totalFlows = () => (state.graph ? state.graph.sports.length : 0);
-// "x/y" in a flower centre if it fits, else just x (x/y is in the hover).
-const countLabel = (x, y) => (x < 10 && y < 10 ? `${x}/${y}` : String(x));
+// Open (or fold again) a wide hop's grouped routers.
+function openGroup(ttl, on) {
+  if (on) state.openCols.add(ttl); else if (ttl == null) state.openCols.clear(); else state.openCols.delete(ttl);
+  if (state.sel && state.sel.startsWith('group@')) state.sel = null;
+  redrawPath();
+}
 
 /* ---------------- rendering ---------------- */
 function renderMeta() {
@@ -399,22 +458,76 @@ function renderFlows() {
   box.innerHTML = '';
   if (!state.graph) return;
   const focus = focusFlows();
-  const merged = state.graph.nodes.filter(isMerged);
-  const tools = merged.length
-    ? ` <button type="button" class="linkbtn" data-all="1">Expand all no-reply hops</button>${state.expanded.size ? ' <button type="button" class="linkbtn" data-all="0">Collapse all</button>' : ''}`
-    : '';
-  const wireTools = () => box.querySelectorAll('[data-all]').forEach(b => b.addEventListener('click', () =>
-    setExpanded(b.dataset.all === '1' ? merged.map(n => n.id) : [...state.expanded], b.dataset.all === '1')));
   if (!focus) {
-    box.innerHTML = `<span class="hint-s">Pick a hop to highlight the flows through it</span>${tools}`;
-    wireTools();
+    box.innerHTML = '<span class="hint-s">Point at a line or a hop to trace its flows; click to keep it</span>';
     return;
   }
-  const n = view().nodes.find(m => m.id === state.sel);
-  const where = state.sel === '__droop' ? 'that ended without reaching it' : `through ${n && n.ip ? n.ip : `TTL ${n ? n.ttl : '?'}`}`;
-  box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b> flows ${esc(where)}</span> <button type="button" class="linkbtn" id="show-all">Show all</button>${tools}`;
-  $('show-all').addEventListener('click', () => select(null));
-  wireTools();
+  let where;
+  if (state.pin) where = state.pin.label;
+  else {
+    const n = view().nodes.find(m => m.id === state.sel);
+    where = state.sel === '__droop' ? 'flows that ended without reaching it'
+      : `flows through ${n && n.ip ? n.ip : n && n.kind === 'group' ? `${n.members.length} grouped routers` : `TTL ${n ? n.ttl : '?'}`}`;
+  }
+  box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b>: ${esc(where)}</span> <button type="button" class="linkbtn" id="show-all">Show all</button>`;
+  $('show-all').addEventListener('click', () => { state.pin = null; state.sel = null; redrawPath(); });
+}
+
+// Line style and grouping controls, between the path head and the path.
+function renderTools() {
+  const box = $('path-tools');
+  if (!state.graph) { box.innerHTML = ''; return; }
+  const merged = state.graph.nodes.filter(isMerged);
+  const grouped = fold(state.graph).groups.size;
+  box.innerHTML = `
+    <span class="tools-l">Lines</span>
+    <span class="seg-s" role="group" aria-label="Line style">
+      <button type="button" data-mode="plain" aria-pressed="${state.lineMode === 'plain'}">Plain</button>
+      <button type="button" data-mode="traffic" aria-pressed="${state.lineMode === 'traffic'}">Show traffic</button>
+    </span>
+    <label class="tools-c"><input type="checkbox" id="line-labels" ${state.lineLabels ? 'checked' : ''}> % and latency on lines</label>
+    ${merged.length ? `<button type="button" class="linkbtn" data-seeds="1">Expand all no-reply hops</button>${state.expanded.size ? ' <button type="button" class="linkbtn" data-seeds="0">Collapse all</button>' : ''}` : ''}
+    ${grouped && state.openCols.size ? '<button type="button" class="linkbtn" id="refold">Fold wide hops again</button>' : ''}`;
+  box.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => { state.lineMode = b.dataset.mode; saveLinePrefs(); redrawPath(); }));
+  $('line-labels').addEventListener('change', e => { state.lineLabels = e.target.checked; saveLinePrefs(); redrawPath(); });
+  box.querySelectorAll('[data-seeds]').forEach(b => b.addEventListener('click', () =>
+    setExpanded(b.dataset.seeds === '1' ? merged.map(n => n.id) : [...state.expanded], b.dataset.seeds === '1')));
+  if ($('refold')) $('refold').addEventListener('click', () => openGroup(null, false));
+}
+// Line style is a per-viewer preference; works without storage too.
+function saveLinePrefs() {
+  try { localStorage.setItem('pathprobe-lines', JSON.stringify({ mode: state.lineMode, labels: state.lineLabels })); } catch (e) { /* no storage */ }
+}
+function loadLinePrefs() {
+  try {
+    const p = JSON.parse(localStorage.getItem('pathprobe-lines') || '{}');
+    if (p.mode === 'plain' || p.mode === 'traffic') state.lineMode = p.mode;
+    if (typeof p.labels === 'boolean') state.lineLabels = p.labels;
+  } catch (e) { /* no storage */ }
+}
+
+// Below the path: step through the flows one by one.
+function renderStepper() {
+  const box = $('stepper');
+  const G = state.graph;
+  if (!G || !G.sports.length) { box.innerHTML = ''; return; }
+  const i = state.pin && state.pin.step != null ? state.pin.step : -1;
+  const s = G.sports[i];
+  const route = i < 0 ? '' : G.nodes.filter(n => n.kind !== 'src' && n.flows.includes(s))
+    .sort((a, b) => a.ttl - b.ttl).map(n => n.ip || '*').join(' → ');
+  box.innerHTML = `<b>Follow a flow</b>
+    <button type="button" class="btn-s" id="flow-prev" aria-label="Previous flow">&#9664;</button>
+    <span class="mono">${i < 0 ? 'all flows' : `flow ${i + 1} of ${G.sports.length} · port ${s}`}</span>
+    <button type="button" class="btn-s" id="flow-next" aria-label="Next flow">&#9654;</button>
+    <span class="route mono">${esc(route)}</span>`;
+  const go = d => {
+    const n = G.sports.length, j = i < 0 ? (d > 0 ? 0 : n - 1) : (i + d + n) % n;
+    state.sel = null;
+    state.pin = { flows: new Set([G.sports[j]]), label: `flow ${j + 1}, port ${G.sports[j]}`, step: j };
+    redrawPath();
+  };
+  $('flow-prev').addEventListener('click', () => go(-1));
+  $('flow-next').addEventListener('click', () => go(1));
 }
 
 // Adds a "droop" destination node when the run didn't reach it, linked
@@ -445,8 +558,6 @@ function withDroop(G, run) {
   return { nodes, edges };
 }
 
-// Layout: a column per TTL, wide enough for an IP label (~100 px) plus
-// air; rows grow with the busiest column so labels never stack.
 // A node label on a small white box, so lines pass under it instead of
 // through it. Width from the mono font (~0.62 em per character).
 function labelText(g, x, y, str, cls) {
@@ -454,22 +565,29 @@ function labelText(g, x, y, str, cls) {
   el('rect', { x: (x - w / 2).toFixed(1), y: y - 10, width: w.toFixed(1), height: 13.5, rx: 3, class: 'lbl-bg' }, g);
   return text(g, x, y, str, cls);
 }
-const COLW = 150, X0 = 60, TOP = 50, ROWH = 112, SEEDH = 60, MIN_H = 330;
-const rowH = n => (n.kind === 'seed' ? SEEDH : ROWH);
+
+// Layout: a column per TTL (wider when lines carry labels); inside a
+// column, rows packed around the middle, each as tall as its node needs:
+// routers with few flows and "no reply" seeds take less room.
+let COLW = 150;
+const X0 = 60, TOP = 50, ROWH = 112, SEEDH = 60, SMALLH = 62, GROUPH = 96, MIN_H = 330;
+// A router with 1/8 of the flows or fewer (2 of 16) is drawn small.
+const isSmall = n => n.kind === 'hop' && n.flows.length <= Math.max(1, totalFlows() / 8);
+const rowH = n => (n.kind === 'seed' ? SEEDH : n.kind === 'group' ? GROUPH : isSmall(n) ? SMALLH : ROWH);
 let lastClick = { id: null, t: 0 };
 
-// Collapsed layout: columns by TTL; inside a column, nodes ordered by
-// where their neighbours sit (a few barycenter sweeps), so links cross
-// less. Spread evenly over the height of the busiest column.
+// Columns by TTL; inside a column, nodes ordered by where their
+// neighbours sit (a few barycenter sweeps) so links cross less, with a
+// grouped "+N routers" node in the middle so its many links stay short.
 function layout(G) {
   const cols = new Map();
   for (const n of G.nodes) { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
   const keys = [...cols.keys()].sort((a, b) => a - b);
   for (const list of cols.values()) list.sort((a, b) => (a.ip ? 0 : 1) - (b.ip ? 0 : 1) || (a.ip && b.ip ? ipCmp(a.ip, b.ip) : a.id.localeCompare(b.id)));
-  const H = Math.max(MIN_H, ...[...cols.values()].map(l => l.reduce((h, n) => h + rowH(n), 0)));
+  const colH = list => list.reduce((h, n) => h + rowH(n), 0);
+  const H = Math.max(MIN_H, ...[...cols.values()].map(colH));
   const y = new Map();
-  const place = () => { for (const list of cols.values()) list.forEach((n, j) => y.set(n.id, (j + .5) / list.length)); };
-  place();
+  for (const list of cols.values()) list.forEach((n, j) => y.set(n.id, (j + .5) / list.length));
   const nbr = new Map();  // id -> [[other id, weight], ...]
   for (const e of G.edges) {
     for (const [a, b] of [[e.src, e.dst], [e.dst, e.src]]) {
@@ -487,29 +605,68 @@ function layout(G) {
       };
       const b = new Map(list.map(n => [n.id, bary(n)]));
       list.sort((p, q) => b.get(p.id) - b.get(q.id));
+      const gi = list.findIndex(n => n.kind === 'group');
+      if (gi >= 0) { const [g] = list.splice(gi, 1); list.splice(Math.floor(list.length / 2), 0, g); }
       list.forEach((n, j) => y.set(n.id, (j + .5) / list.length));
     }
   }
   const pos = new Map();
-  for (const [ttl, list] of cols) list.forEach((n, j) => pos.set(n.id, [X0 + ttl * COLW, TOP + (j + .5) * H / list.length]));
+  for (const [ttl, list] of cols) {
+    let yy = TOP + (H - colH(list)) / 2;
+    for (const n of list) { pos.set(n.id, [X0 + ttl * COLW, yy + rowH(n) / 2]); yy += rowH(n); }
+  }
   return { pos, H, cols, keys };
 }
+
+// Where each link meets a flower: outgoing links spread down the right
+// side in the order of their far ends, incoming ones down the left, so
+// lines keep their order through a router instead of meeting in a knot.
+function linkPorts(G, pos, width) {
+  const out = new Map(), inn = new Map();
+  for (const e of G.edges) {
+    if (!pos.has(e.src) || !pos.has(e.dst)) continue;
+    if (!out.has(e.src)) out.set(e.src, []); out.get(e.src).push(e);
+    if (!inn.has(e.dst)) inn.set(e.dst, []); inn.get(e.dst).push(e);
+  }
+  const byId = new Map(G.nodes.map(n => [n.id, n]));
+  const room = id => { const n = byId.get(id); return !n ? 30 : n.kind === 'seed' ? 10 : isSmall(n) ? 20 : 32; };
+  const off = new Map();
+  const stack = (list, far, side, r) => {
+    list.sort((a, b) => pos.get(a[far])[1] - pos.get(b[far])[1]);
+    const gap = 1.5, sum = list.length * width + gap * (list.length - 1), k = Math.min(1, r / Math.max(sum, 1));
+    let y = -sum * k / 2;
+    for (const e of list) { off.set(`${side}|${e.src}>${e.dst}`, y + width * k / 2); y += (width + gap) * k; }
+  };
+  for (const [id, list] of out) stack(list, 'dst', 'o', room(id));
+  for (const [id, list] of inn) stack(list, 'src', 'i', room(id));
+  return off;
+}
+
+const LINE_W = 3.5;
+// "Show traffic": light green (few of all flows) to dark green (all flows).
+const SHADE_LO = [211, 230, 204], SHADE_HI = [44, 99, 36];
+const shade = t => `rgb(${SHADE_LO.map((lo, i) => Math.round(lo + (SHADE_HI[i] - lo) * Math.max(0, Math.min(1, t)))).join(',')})`;
+
 function renderPath(animate) {
   const body = $('path-body'), run = cur();
   body.innerHTML = '';
   $('lower').hidden = !state.graph;
+  $('path-legend').hidden = true;
+  renderTools();
+  renderStepper();
   if (run.probe_status === 'local_network_down') {
     body.innerHTML = `<div class="empty"><svg viewBox="0 0 100 70" aria-hidden="true"></svg><h3>Nothing grew this round</h3><p>The probe's own network was down (${esc(run.probe_status_reason || 'unknown reason')}), so no probes were sent. This says nothing about the path to ${esc(run.dst)}.</p></div>`;
     pot(body.querySelector('svg'), 50, 40, 1, 31);
     return;
   }
-  const base = withDroop(state.graph, run);
+  COLW = state.lineLabels ? 200 : 150;
+  // Positions come from the folded, collapsed graph, so expanding a seed
+  // or opening a wide hop only grows its own column: its members stack
+  // down from where it was, and the nodes below it move down.
+  const base = withDroop(fold(state.graph).graph, run);
   const G = withDroop(view(), run);
-  const focus = focusFlows(), total = totalFlows();
+  const total = totalFlows();
   const byId = new Map(G.nodes.map(n => [n.id, n]));
-  // Positions come from the collapsed graph, so expanding a seed only
-  // grows its own column: its members stack down from where the seed
-  // was, and the nodes below it in that column move down.
   const L = layout(base);
   const pos = new Map(L.pos);
   let bottom = TOP + L.H;
@@ -517,53 +674,66 @@ function renderPath(animate) {
     let shift = 0;
     for (const n of L.cols.get(k)) {
       const [x, y0] = L.pos.get(n.id);
-      if (n.members && state.expanded.has(n.id)) {
+      if (n.kind === 'seed' && n.members && state.expanded.has(n.id)) {
         n.members.forEach((m, i) => pos.set(m.id, [x, y0 + shift + i * SEEDH]));
         shift += (n.members.length - 1) * SEEDH;
+      } else if (n.kind === 'group' && state.openCols.has(n.ttl)) {
+        let yy = y0 - GROUPH / 2 + shift;
+        for (const m of n.members) { pos.set(m.id, [x, yy + rowH(m) / 2]); yy += rowH(m); }
+        shift += n.members.reduce((h, m) => h + rowH(m), 0) - GROUPH;
       } else {
         pos.set(n.id, [x, y0 + shift]);
       }
     }
     bottom = Math.max(bottom, TOP + L.H + shift);
   }
-  const cols = new Map();
-  for (const n of G.nodes) { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
-  const lastCol = Math.max(...cols.keys());
-  const W = X0 + lastCol * COLW + 90, HH = bottom + 46;
+  const keys = [...new Set(G.nodes.map(n => n.ttl))].sort((a, b) => a - b);
+  const W = X0 + Math.max(...keys) * COLW + 90, HH = bottom + 46;
   const wrap = document.createElement('div');
   wrap.className = 'path-scroll';
   body.appendChild(wrap);
   const svg = el('svg', { id: 'path', width: W, height: HH, viewBox: `0 0 ${W} ${HH}`, role: 'img', 'aria-label': `Path from this probe to ${run.dst}` }, wrap);
-
-  for (const ttl of [...cols.keys()].sort((a, b) => a - b)) {
-    const kind = cols.get(ttl)[0].kind;
+  svg.classList.add(state.lineMode === 'traffic' ? 'traffic' : 'plain');
+  for (const ttl of keys) {
+    const kind = (G.nodes.find(n => n.ttl === ttl) || {}).kind;
     text(svg, X0 + ttl * COLW, 16, ttl === 0 ? 'PROBE' : kind === 'droop' ? 'DESTINATION' : `TTL ${ttl}`, 'lbl-head');
   }
 
-  const outX = n => n.kind === 'src' ? 30 : n.kind === 'seed' ? 9 : 22;
-  const inX = n => n.kind === 'seed' ? 9 : n.kind === 'dest' ? 34 : n.kind === 'droop' ? 16 : 22;
-  const vines = el('g', {}, svg);
-  const shares = [];  // drawn last, above the flowers, shown on hover
+  const drawn = { links: [], labels: [], nodes: [] };
+  state.drawn = drawn;
+  const ports = linkPorts(G, pos, LINE_W);
+  const outX = n => (n.kind === 'src' ? 30 : n.kind === 'seed' ? 9 : n.kind === 'group' ? 26 : isSmall(n) ? 15 : 22);
+  const inX = n => (n.kind === 'seed' ? 9 : n.kind === 'dest' ? 34 : n.kind === 'droop' ? 16 : n.kind === 'group' ? 26 : isSmall(n) ? 15 : 22);
+  const lines = el('g', {}, svg);
+  const labelLayer = el('g', { class: 'link-labels' }, svg);
+  const toLabel = [];
   for (const e of G.edges) {
     const a = byId.get(e.src), b = byId.get(e.dst);
-    if (!a || !b) continue;
+    if (!a || !b || !pos.has(a.id) || !pos.has(b.id)) continue;
     const pa = pos.get(a.id), pb = pos.get(b.id);
-    const g = el('g', {}, vines);
-    if (focus) g.classList.add(e.flows.some(s => focus.has(s)) ? 'hl' : 'dim');
+    const p0 = [pa[0] + outX(a), pa[1] + (ports.get(`o|${e.src}>${e.dst}`) || 0)];
+    const p1 = [pb[0] - inX(b), pb[1] + (b.kind === 'droop' ? 8 : 0) + (ports.get(`i|${e.src}>${e.dst}`) || 0)];
+    const g = el('g', { class: 'link' }, lines);
     if (animate) { g.classList.add('fadein'); g.style.animationDelay = `${a.ttl * 70}ms`; }
-    g.classList.add('link');
     el('title', {}, g).textContent = linkText(run, b, e);
-    const d = vine(g, [pa[0] + outX(a), pa[1]], [pb[0] - inX(b), pb[1] + (b.kind === 'droop' ? 8 : 0)], {
-      flows: e.flows.length, share: e.share, cls: VINE[b.health], seed: hashStr(e.src + '>' + e.dst),
+    const cls = VINE[b.health] || 'v-ok';
+    const traffic = total ? e.flows.length / total : 0;  // share of ALL flows on this link
+    const style = state.lineMode === 'traffic' ? (cls === 'v-ok' ? { style: `stroke:${shade(traffic)}` } : { opacity: (.35 + .65 * traffic).toFixed(2) }) : {};
+    const d = link(g, p0, p1, { cls, width: LINE_W, ...style });
+    el('path', { d, class: 'hit' }, g);
+    const what = `the ${plural(e.flows.length, 'flow')} on this link`;
+    g.addEventListener('mouseenter', () => hover(new Set(e.flows)));
+    g.addEventListener('mouseleave', () => hover(null));
+    g.addEventListener('click', () => {
+      state.sel = null;
+      state.pin = state.pin && state.pin.label === what && state.pin.key === `${e.src}>${e.dst}` ? null : { flows: new Set(e.flows), label: what, key: `${e.src}>${e.dst}` };
+      redrawPath();
     });
-    const hit = el('path', { d, class: 'hit' }, g);
-    // The share of the previous router's flows, shown on hover.
-    // Not on silent-hop links (counts split per flow) or "not reached".
-    if (e.share != null && !e.silent && b.kind !== 'droop') {
-      const p = hit.getPointAtLength(hit.getTotalLength() * .5);
-      shares.push([g, p, `${Math.round(e.share * 100)}%`]);
-    }
+    drawn.links.push([g, e]);
+    toLabel.push([e, a, b, p0, p1]);
   }
+  if (state.lineLabels) drawLinkLabels(labelLayer, toLabel, G, pos, drawn);
+
   const notes = [];
   if (G.edges.some(e => e.silent)) notes.push('Seeds are hops that didn\'t answer: whether a seed is one router or several is unknown, so the split around it is a best guess.');
   if (!state.graph.share_flows && state.graph.sports.length) {
@@ -572,14 +742,20 @@ function renderPath(animate) {
       : 'Pinned source ports only: how traffic splits across links isn\'t measured in this run.');
   }
   if (notes.length) body.insertAdjacentHTML('beforeend', `<p class="path-note">${notes.map(esc).join(' ')}</p>`);
+  if (state.lineMode === 'traffic') {
+    const lg = $('path-legend');
+    lg.hidden = false;
+    lg.innerHTML = 'Line darkness = share of all flows that used the link: ' + [.1, .3, .5, .75, 1]
+      .map(t => `<span class="sw" style="background:${shade(t)}"></span>${Math.round(t * 100)}%`).join(' ');
+  }
 
   for (const n of G.nodes) {
+    if (!pos.has(n.id)) continue;
     const [x, y] = pos.get(n.id);
     const g = el('g', { class: 'node', tabindex: 0, role: 'button', 'aria-label': nodeLabel(run, n) }, svg);
     el('title', {}, g).textContent = nodeTitle(run, n, total);
     g.dataset.id = n.id;
     if (state.sel === n.id) g.classList.add('sel');
-    if (focus && n.kind !== 'src' && !n.flows.some(s => focus.has(s))) g.classList.add('dim');
     const art = el('g', { class: 'art' + (animate ? ' grow' : '') }, g);
     if (animate) art.style.animationDelay = `${n.ttl * 70}ms`;
     const sd = hashStr(n.id);
@@ -589,11 +765,20 @@ function renderPath(animate) {
       el('circle', { cx: x, cy: y, r: 32, class: 'ring' }, g);
       can(art, x, y, 1, 41);
       labelText(g, x, y + 34, run.src || 'this probe', 'lbl-ip');
+    } else if (n.kind === 'hop' && isSmall(n)) {
+      el('circle', { cx: x, cy: y, r: 20, class: 'ring' }, g);
+      blossom(art, x, y, { label: countLabel(n.flows.length, total), health: n.health, answered: n.received, sent: n.sent, rl: n.rate_limited && lost > 0, s: .72, seed: sd });
+      labelText(g, x, y + 26, n.ip, lost ? lc.replace('lbl ', 'lbl-ip ') : 'lbl-ip');
     } else if (n.kind === 'hop') {
       el('circle', { cx: x, cy: y, r: 27, class: 'ring' }, g);
       blossom(art, x, y, { label: countLabel(n.flows.length, total), health: n.health, answered: n.received, sent: n.sent, rl: n.rate_limited && lost > 0, seed: sd });
       labelText(g, x, y + 36, n.ip, 'lbl-ip');
       labelText(g, x, y + 48, `${ms(n.rtt_avg_ms)} ms${lost ? ` · ${pctOf(n)}${n.rate_limited ? ' rl?' : ''}` : ''}`, lc);
+    } else if (n.kind === 'group') {
+      el('circle', { cx: x, cy: y, r: 30, class: 'ring' }, g);
+      bouquet(art, x, y, { count: n.members.length, health: n.health, seed: sd });
+      labelText(g, x, y + 34, `${n.members.length} more routers`, 'lbl-ip');
+      labelText(g, x, y + 46, `${plural(n.flows.length, 'flow')} · click to open`, 'lbl');
     } else if (n.kind === 'seed') {
       el('circle', { cx: x, cy: y, r: 14, class: 'ring' }, g);
       seed(art, x, y, .85, sd, n.rate_limited);
@@ -614,7 +799,11 @@ function renderPath(animate) {
       labelText(g, x, y + 44, run.dst, 'lbl-ip');
       labelText(g, x, y + 56, 'not reached', 'lbl lbl-loss');
     }
-    const pick = () => select(n.id);
+    if (n.kind !== 'src') {
+      g.addEventListener('mouseenter', () => hover(new Set(n.flows)));
+      g.addEventListener('mouseleave', () => hover(null));
+    }
+    const pick = () => (n.kind === 'group' ? openGroup(n.ttl, true) : select(n.id));
     // Two clicks on the same seed within 400 ms expand / collapse it.
     // Timed by hand: the first click redraws the path, so the browser's
     // own dblclick may never reach the new element.
@@ -626,16 +815,64 @@ function renderPath(animate) {
       pick();
     });
     g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+    drawn.nodes.push([g, n]);
   }
+  applyFocus(focusFlows());
+}
 
-  // Share labels only while the mouse is on their line, so they never
-  // sit on top of IPs. Own layer on top, so a shown label isn't hidden.
-  const layer = el('g', { class: 'share-layer' }, svg);
-  for (const [g, p, str] of shares) {
-    const t = text(layer, p.x, p.y - 7, str, 'lbl-share');
-    g.addEventListener('mouseenter', () => t.classList.add('show'));
-    g.addEventListener('mouseleave', () => t.classList.remove('show'));
+// Labels on the lines: the split at the router before the link (as in
+// the hover, x of y flows) and the latency the link adds (next hop's RTT
+// minus this hop's). Busiest links first; a label that would cover
+// another label, a flower or a router's name is left out (the hover
+// still has the numbers).
+function drawLinkLabels(layer, items, G, pos, drawn) {
+  const boxes = [];
+  for (const n of G.nodes) {
+    if (!pos.has(n.id)) continue;
+    const [x, y] = pos.get(n.id);
+    const r = n.kind === 'seed' ? 14 : isSmall(n) ? 20 : 28;
+    boxes.push([x - r, y - r, x + r, y + r]);
+    if (n.kind !== 'seed') boxes.push([x - 58, y + r - 2, x + 58, y + (n.kind === 'dest' ? 82 : isSmall(n) ? 32 : 52)]);
+    else boxes.push([x - 45, y + 10, x + 45, y + 26]);
   }
+  const taken = r => boxes.some(b => r[0] < b[2] && b[0] < r[2] && r[1] < b[3] && b[1] < r[3]);
+  items.sort((p, q) => q[0].flows.length - p[0].flows.length);
+  for (const [e, a, b, p0, p1] of items) {
+    if (e.silent || b.kind === 'droop') continue;
+    const parts = [];
+    if (e.share != null) parts.push(`${Math.round(e.share * 100)}%`);
+    const ra = a.kind === 'src' ? 0 : a.rtt_avg_ms, rb = b.rtt_avg_ms;
+    if (ra != null && rb != null && a.kind !== 'group' && b.kind !== 'group') parts.push(`+${Math.max(0, rb - ra).toFixed(1)} ms`);
+    if (!parts.length) continue;
+    const str = parts.join(' · '), w = str.length * 5.6 + 6;
+    const x = (p0[0] + p1[0]) / 2, y = (p0[1] + p1[1]) / 2;
+    const r = [x - w / 2 - 2, y - 8, x + w / 2 + 2, y + 6];
+    if (taken(r)) continue;
+    boxes.push(r);
+    const t = el('g', { class: 'link-label' }, layer);
+    el('rect', { x: (x - w / 2).toFixed(1), y: (y - 7).toFixed(1), width: w.toFixed(1), height: 12, rx: 3, class: 'lbl-bg' }, t);
+    text(t, x, y + 2.5, str, 'lbl-link');
+    drawn.labels.push([t, e]);
+  }
+}
+
+// Highlight `f` (a Set of flows) on what's drawn, without redrawing:
+// their links get an ink outline, everything else fades.
+function applyFocus(f) {
+  const d = state.drawn;
+  if (!d) return;
+  for (const [g, e] of d.links) {
+    const on = f && e.flows.some(s => f.has(s));
+    g.classList.toggle('hl', !!on);
+    g.classList.toggle('dim', !!(f && !on));
+  }
+  for (const [t, e] of d.labels) t.classList.toggle('dim', !!(f && !e.flows.some(s => f.has(s))));
+  for (const [g, n] of d.nodes) g.classList.toggle('dim', !!(f && n.kind !== 'src' && !n.flows.some(s => f.has(s))));
+}
+// Pointing at a line or a hop traces its flows for as long as the
+// pointer is there; leaving shows the clicked / selected ones again.
+function hover(flows) {
+  applyFocus(flows || focusFlows());
 }
 
 // Pick a node (again = unpick): highlight its flows, show its numbers.
@@ -643,6 +880,13 @@ function select(id) {
   // A table row for an expanded group selects its first member.
   const g = id && state.graph.nodes.find(n => n.id === id);
   if (g && g.members && state.expanded.has(id)) id = g.members[0].id;
+  // A router folded into a wide hop's group: open that hop first.
+  if (id && !view().nodes.some(n => n.id === id)) {
+    for (const grp of fold(state.graph, state.openCols).groups.values()) {
+      if (grp.members.some(m => m.id === id)) state.openCols.add(grp.ttl);
+    }
+  }
+  state.pin = null;
   state.sel = state.sel === id ? null : id;
   redrawPath();
 }
@@ -666,9 +910,10 @@ function linkText(run, b, e) {
   let flows = e.share == null
     ? `${e.flows.length} flow${e.flows.length > 1 ? 's' : ''} on this link`
     : `${e.crossed} of ${e.reached} flows took this link (${Math.round(e.share * 100)}%)`;
-  if (e.silent) flows += ' · silent hop: counts are split per flow';
+  if (e.silent) flows += ' · next to a hop that didn\'t answer: the split is a best guess';
   if (b.kind === 'droop') return `${run.dst} not reached · ${flows}`;
   if (b.kind === 'seed') return `No reply at TTL ${b.ttl}${b.rate_limited ? ', probably ICMP rate limiting' : ''} · ${flows}`;
+  if (b.kind === 'group') return `${b.members.length} grouped routers · ${flows} · click the bouquet to open`;
   const name = b.kind === 'dest' ? `${b.ip} (destination)` : b.ip;
   if (b.health === 'ok') return `${name}: answered all ${b.sent} probes · ${flows}`;
   const got = `${b.received} of ${b.sent} answered`;
@@ -678,6 +923,7 @@ function linkText(run, b, e) {
 
 function nodeLabel(run, n) {
   if (n.kind === 'src') return 'This probe';
+  if (n.kind === 'group') return `TTL ${n.ttl}, ${n.members.length} grouped routers, ${n.flows.length} flows`;
   if (n.kind === 'droop') return `${run.dst} not reached`;
   if (n.kind === 'seed') return `TTL ${n.ttl}, no reply`;
   return `TTL ${n.ttl}, ${n.ip}, ${n.received} of ${n.sent} answered`;
@@ -688,6 +934,7 @@ function nodeTitle(run, n, total) {
   const flows = `Flows through it: ${n.flows.length} of ${total}`;
   const pick = 'Click to highlight its flows';
   if (n.kind === 'src') return `This probe (${run.src || ''})\n${total} flows start here`;
+  if (n.kind === 'group') return `${n.members.length} routers at TTL ${n.ttl} with few flows each:\n${n.members.map(m => `${m.ip} (${m.flows.length})`).join('\n')}\n${flows}\nClick to show them`;
   if (n.kind === 'droop') return `${run.dst} not reached\n${pick}`;
   if (n.kind === 'seed') {
     const more = isMerged(n) ? `\n${n.members.length} flows had no reply here; double-click or use Expand in Details to show each` : n.group ? '\nDouble-click to collapse' : '';
@@ -794,17 +1041,21 @@ function renderGuide() {
       [g => blossom(g, 32, 24, { label: '4/4', health: 'warn', answered: 10, sent: 12, s: .95, seed: 72 }), 'Petal colour', 'Health: pink = answered every probe, orange = some loss, red = lost half or more.'],
       [g => blossom(g, 32, 24, { label: '2/4', health: 'loss', answered: 2, sent: 6, s: .95, seed: 73 }), 'Faint petals', 'The share of probes this router didn\'t answer.'],
       [g => blossom(g, 32, 24, { label: '2/4', health: 'rl', answered: 4, sent: 6, rl: true, s: .95, seed: 74 }), 'Dashed orange petals', 'Lost probes, but later hops answered, so the router is probably rate limiting its ICMP replies. Usually harmless.'],
+      [g => blossom(g, 32, 24, { label: '1', health: 'ok', answered: 3, sent: 3, s: .72, seed: 77 }), 'Small flower', 'A router with only a few of the flows (2 of 16 or fewer). Its latency is in the hover.'],
+      [g => bouquet(g, 32, 24, { count: 6, seed: 78 }), 'Bouquet', 'A wide hop: its busiest routers are shown and the rest are folded into "+6 more routers". Click it to show them.'],
       [g => seed(g, 32, 22, 1, 74), 'Seed', 'No reply at this TTL. Flows with no reply between the same two routers share one seed (with a small +); select it and press Expand, or double-click, to see each flow.'],
       [g => bloom(g, 32, 15, .45, 75, { label: '4/4' }), 'Big flower', 'The destination answered (SYN-ACK = port open, RST = closed). The number = flows that reached it.'],
       [g => droop(g, 18, 6, .55, 76), 'Drooping flower', 'No flow reached the destination.'],
     ]],
-    ['Lines', '(colour describes the hop the line leads into; hover a line for its numbers)', [
-      [g => vine(g, [6, 24], [58, 24], { cls: 'v-ok', flows: 2, seed: 81 }), 'Green', 'Next hop answered every probe.'],
-      [g => vine(g, [6, 24], [58, 24], { cls: 'v-rl', flows: 2, seed: 82 }), 'Dashed orange', 'Next hop lost probes, but later hops are fine: probably ICMP rate limiting, not a real problem.'],
-      [g => vine(g, [6, 24], [58, 24], { cls: 'v-warn', flows: 2, seed: 83 }), 'Solid orange', 'Next hop lost under half its probes, not explained by rate limiting. Worth watching.'],
-      [g => vine(g, [6, 24], [58, 24], { cls: 'v-loss', flows: 2, seed: 84 }), 'Red', 'Next hop lost half or more of its probes.'],
-      [g => vine(g, [6, 24], [58, 24], { cls: 'v-off', flows: 2, seed: 85 }), 'Grey dotted', 'Leads to a hop that never answered.'],
-      [g => { vine(g, [6, 15], [58, 15], { share: .75, seed: 86 }); text(g, 32, 9, '75%', 'lbl-share'); vine(g, [6, 37], [58, 37], { share: .25, seed: 87 }); text(g, 32, 31, '25%', 'lbl-share'); }, 'Thickness and %', 'Thicker and darker = more of the previous router\'s flows took this link. Point at a line to see its share, e.g. 75% where a router splits traffic (ECMP), 100% where all flows went the same way.'],
+    ['Lines', '(colour describes the hop the line leads into)', [
+      [g => link(g, [6, 24], [58, 24], { cls: 'v-ok', style: 'stroke:var(--line-plain)' }), 'Soft green', 'Next hop answered every probe.'],
+      [g => link(g, [6, 24], [58, 24], { cls: 'v-rl' }), 'Dashed orange', 'Next hop lost probes, but later hops are fine: probably ICMP rate limiting, not a real problem.'],
+      [g => link(g, [6, 24], [58, 24], { cls: 'v-warn' }), 'Solid orange', 'Next hop lost under half its probes, not explained by rate limiting. Worth watching.'],
+      [g => link(g, [6, 24], [58, 24], { cls: 'v-loss' }), 'Red', 'Next hop lost half or more of its probes.'],
+      [g => link(g, [6, 24], [58, 24], { cls: 'v-off' }), 'Grey dotted', 'Leads to a hop that never answered.'],
+      [g => { link(g, [4, 30], [60, 30], { cls: 'v-ok', style: 'stroke:var(--line-plain)' }); el('rect', { x: 2, y: 16, width: 60, height: 12, rx: 3, class: 'lbl-bg' }, g); text(g, 32, 25, '38% · +1.3 ms', 'lbl-link'); }, 'Numbers on a line', '38% of the previous router\'s flows took this link, and it adds 1.3 ms of latency. Hidden where there\'s no room; the hover always has them.'],
+      [g => { link(g, [6, 16], [58, 16], { cls: 'v-ok', style: `stroke:${shade(.2)}` }); link(g, [6, 34], [58, 34], { cls: 'v-ok', style: `stroke:${shade(1)}` }); }, 'Show traffic', 'Switch above the path: darker green = more of all flows use the link.'],
+      [g => { link(g, [4, 24], [60, 24], { cls: 'v-ok', style: 'stroke:var(--leaf)' }); g.classList.add('link', 'hl'); }, 'Outlined', 'The flows you point at, clicked, or follow with the arrows below the path.'],
     ]],
     ['Timeline buds', '(one per run)', [
       [g => bud(g, 32, 12, 'ok', 1.4, 91), 'Green', 'Destination reached, nothing unusual.'],

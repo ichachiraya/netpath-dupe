@@ -168,8 +168,10 @@ green ok, orange warning, red not reached, grey probe offline), the
 merged path drawn left to right (one flower per router: the number in
 its centre = flows through it, petal colour = health, faint petals =
 share of probes lost, dashed orange = probably ICMP rate limiting;
-seed = no reply; line thickness and hover % = how traffic splits; click
-a hop to highlight its flows), a per-hop table and a details panel. Read-only, no
+seed = no reply; "38% · +1.3 ms" on a line = how traffic splits there and
+the latency the link adds; point at a line or hop to trace its flows;
+wide hops fold into a "+N routers" bouquet; a Plain / Show traffic
+switch), a per-hop table and a details panel. Read-only, no
 auth, localhost by default. Details: [server/README.md](server/README.md).
 
 ## Saving results
