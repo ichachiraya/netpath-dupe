@@ -505,3 +505,24 @@ def test_match_batch_matches_by_port_then_ip_id():
 def test_probe_batch_refuses_a_port_twice():
     with pytest.raises(ValueError):
         tracer.probe_batch(DST_IP, DPORT, {}, [(20001, 3, 0), (20001, 4, 0)], 1.0, 0.0)
+
+
+def test_sniffer_listens_on_the_interface_of_the_current_route(monkeypatch):
+    class Route:
+        def __init__(self, iface):
+            self.iface = iface
+
+        def route(self, dst):
+            return (self.iface, "172.20.10.2", "172.20.10.1")
+
+    monkeypatch.setattr(tracer.conf, "route", Route("ens38"))
+    assert tracer.route_iface("8.8.8.8") == "ens38"
+    monkeypatch.setattr(tracer.conf, "route", Route(""))
+    assert tracer.route_iface("8.8.8.8") is None
+
+    class Broken:
+        def route(self, dst):
+            raise OSError("no route")
+
+    monkeypatch.setattr(tracer.conf, "route", Broken())
+    assert tracer.route_iface("8.8.8.8") is None

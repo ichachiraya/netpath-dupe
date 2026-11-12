@@ -72,6 +72,22 @@ ARP_TRIES = 3
 _ATF_COM = 0x2
 
 
+def route_iface(dst_ip: str) -> Optional[str]:
+    """The interface the route to dst_ip uses right now (None if unknown).
+
+    The sniffer must listen there: without an iface, Scapy sniffs
+    conf.iface, which it picks once at import from the default route.
+    After a failover (e.g. route-failover moving the default from ens33
+    to a hotspot on ens38) probes went out on the new interface while
+    replies were awaited on the old one, so every hop looked silent.
+    """
+    try:
+        iface = conf.route.route(dst_ip)[0]
+    except Exception:
+        return None
+    return iface or None
+
+
 def refresh_routes() -> None:
     """Re-read the OS routing table into Scapy.
 
@@ -334,7 +350,8 @@ def _probe_one_ttl(
     # promisc=False: replies are addressed to us, and promiscuous mode
     # would need CAP_NET_ADMIN on top of CAP_NET_RAW.
     captured = []
-    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False)
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False,
+                           iface=route_iface(dst_ip))
     sniffer.start()
     sent_times = {}
     try:
@@ -441,7 +458,8 @@ def probe_batch(
         raise ValueError("probe_batch: each source port at most once per batch")
     bpf_filter = f"icmp or (tcp and host {dst_ip})"
     captured: list = []
-    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False)
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=captured.append, promisc=False,
+                           iface=route_iface(dst_ip))
     sniffer.start()
     pending: Dict[int, Tuple[int, int, float]] = {}
     pacer = _SendPacer(delay)
