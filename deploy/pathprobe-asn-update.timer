@@ -1,0 +1,13 @@
+# Weekly refresh of the IP -> network (ASN) table; also runs soon after
+# boot if a run was missed (Persistent).
+
+[Unit]
+Description=pathprobe: weekly IP-to-network (ASN) table download
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

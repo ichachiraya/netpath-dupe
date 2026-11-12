@@ -135,6 +135,21 @@ Optional flags in `PATHPROBE_DISCOVERY_ARGS` (`--budget`, `--max-probes`,
 scheduler reuse each Full-mode target's port map; leave it off until
 pinned ports passed the hotspot test (docs/multipath-design.md).
 
+## Networks (ISP) in the UI
+
+The path view folds consecutive hops of one network (ASN) into one node.
+It needs an IP-to-network table: `pathprobe-asn-update.timer` downloads
+iptoasn.com's public `ip2asn-v4.tsv.gz` weekly (`deploy/update-asn.sh`,
+as user `pathprobe`) to `/var/lib/pathprobe/ip2asn-v4.tsv.gz`, where
+`pathprobe-server` reads it (`--asn-file` / `PATHPROBE_ASN_FILE` to move
+it) and reloads it when it changes. No hop IP is sent anywhere.
+
+    sudo systemctl enable --now pathprobe-asn-update.timer
+    sudo systemctl start pathprobe-asn-update      # first download now
+    journalctl -u pathprobe-asn-update
+
+Without the file only private and carrier NAT addresses are grouped.
+
 ## Uninstall
 
 ```sh
@@ -147,3 +162,9 @@ sudo rm -rf /var/lib/pathprobe      # stored results -- back up first
 sudo userdel pathprobe              # also removes the group if it's the user's only one
 sudo groupdel pathprobe 2>/dev/null || true
 ```
+
+## Route failover (optional, separate)
+
+`deploy/route-failover/` keeps the probe VM on the internet by moving
+the default route from ens33 to the phone hotspot (ens38) when ens33
+has no internet, and back. Not installed by `install.sh`; see its README.

@@ -1,0 +1,28 @@
+# Downloads the IP -> network (ASN) table pathprobe-server uses to group
+# hops by network (deploy/update-asn.sh). Started by
+# pathprobe-asn-update.timer; run once by hand with
+#   sudo systemctl start pathprobe-asn-update
+
+[Unit]
+Description=pathprobe: download the IP-to-network (ASN) table
+Documentation=file:///opt/pathprobe/server/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pathprobe
+Group=pathprobe
+ExecStart=/opt/pathprobe/deploy/update-asn.sh
+StateDirectory=pathprobe
+StateDirectoryMode=0750
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

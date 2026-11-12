@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 20 s which link reaches the internet
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=20s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

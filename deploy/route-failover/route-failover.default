@@ -1,0 +1,15 @@
+# /etc/default/route-failover: settings for route-failover (defaults shown).
+# PRIMARY is preferred while it reaches the internet; BACKUP takes over
+# after FAILS_TO_SWITCH failed checks (one check every 20 s) and hands
+# back after OKS_TO_RETURN good ones. BACKUP's default route must exist
+# with a metric between METRIC_UP and METRIC_DOWN (ens38's DHCP route
+# has 200).
+PRIMARY=ens33
+BACKUP=ens38
+# PRIMARY's gateway; empty = read from its current default route.
+PRIMARY_GW=203.159.103.129
+CHECK_HOSTS="1.1.1.1 8.8.8.8"
+FAILS_TO_SWITCH=3
+OKS_TO_RETURN=3
+METRIC_UP=50
+METRIC_DOWN=300

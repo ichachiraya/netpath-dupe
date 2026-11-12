@@ -1,0 +1,23 @@
+# One internet check of the primary link; see route-failover.sh.
+# Runs as root but may only change routes and ping (CAP_NET_ADMIN,
+# CAP_NET_RAW); everything else is read-only.
+[Unit]
+Description=Default route failover check (primary link -> hotspot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/route-failover
+ExecStart=/usr/local/sbin/route-failover
+# The state file (consecutive fails / oks) must survive between runs.
+RuntimeDirectory=route-failover
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX

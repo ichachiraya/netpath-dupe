@@ -12,6 +12,8 @@ CONF_DIR=/etc/pathprobe
 UNIT=pathprobe-scheduler.service
 SERVER_UNIT=pathprobe-server.service
 DISCOVERY_UNIT=pathprobe-discovery.service
+ASN_UNIT=pathprobe-asn-update.service
+ASN_TIMER=pathprobe-asn-update.timer
 USER_NAME=pathprobe
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -98,6 +100,8 @@ echo "==> unit /etc/systemd/system/$UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$UNIT" "/etc/systemd/system/$UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$SERVER_UNIT" "/etc/systemd/system/$SERVER_UNIT"
 install -m 644 -o root -g root "$REPO_DIR/deploy/$DISCOVERY_UNIT" "/etc/systemd/system/$DISCOVERY_UNIT"
+install -m 644 -o root -g root "$REPO_DIR/deploy/$ASN_UNIT" "/etc/systemd/system/$ASN_UNIT"
+install -m 644 -o root -g root "$REPO_DIR/deploy/$ASN_TIMER" "/etc/systemd/system/$ASN_TIMER"
 systemctl daemon-reload
 
 # An env file from before the web UI lacks its settings (this script
@@ -120,6 +124,12 @@ Web UI (optional; read PATHPROBE_SERVER_* in the env file first):
 
   sudo systemctl enable --now pathprobe-server
   journalctl -u pathprobe-server -f
+
+Group hops by network (ISP) in the UI (optional; downloads a public
+IP-to-network table now, then weekly):
+
+  sudo systemctl enable --now pathprobe-asn-update.timer
+  sudo systemctl start pathprobe-asn-update     # first download right away
 
 Full discovery (optional; runs "Discover" from the UI and Full-mode
 targets daily):
