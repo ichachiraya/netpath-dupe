@@ -46,7 +46,7 @@ pathprobe-server --db sqlite:///data/pathprobe.db
 | `POST /v1/targets/{id}/discover` | queue a full discovery (202 + the request; the open one if already queued/running) |
 | `DELETE /v1/targets/{id}` | delete the target and all its runs; returns `{target, deleted_runs}` |
 | `DELETE /v1/runs?host=&port=` | delete the runs of a host that isn't a target (409 if it is); returns `{deleted_runs}` |
-| `GET /v1/runs?host=&port=&limit=24` | timeline entries, **oldest first**: run summary + `status` (`ok`/`warn`/`loss`/`off`), `label`, `new_hops`, `dest_ttl`, `flows_reached`. `host` = the target's host as asked; `dst=` (resolved IP) still works |
+| `GET /v1/runs?host=&port=&src=&limit=24` | timeline entries, **oldest first**: run summary + `status` (`ok`/`warn`/`loss`/`off`), `label`, `new_hops`, `dest_ttl`, `flows_reached`. `host` = the target's host as asked; `dst=` (resolved IP) still works; `src=` keeps the runs from one source IP. With `host` and `port` also `sources`: `[{src, runs, last_started_at}]`, newest first, whatever `src` is, and `latest_discovery`: the timeline entry of the newest finished full discovery (any source; found via `discovery_requests.run_id`), or null. `/v1/targets` gives managed targets `latest_discovery_run: {id, started_at}` |
 | `GET /v1/runs/{id}` | the run exactly as `ResultStore.get_run()` returns it |
 | `GET /v1/runs/{id}/graph?sport=` | the stored merged graph, each node with summed probes, RTT min/avg/max, loss, `rate_limited`, `health`, flows; each edge with transit likelihood `crossed`/`reached`/`share` and `silent`; `share_flows`; `sport` keeps one flow (shares stay whole-run) |
 | `/docs` | OpenAPI page |
@@ -69,6 +69,21 @@ only, never a warning. Each run uses fresh random source ports, so with
 4 flows over Google's ECMP fabric every run samples different routers:
 on the real 2026-10-20/21 data, "any new router" flagged 18 of 19 runs
 with a 3-run lookback and still about a third with 12.
+
+Both the hop-count change and `new_hops` compare a run only with earlier
+runs **from the same source IP** (`runs.src`). A probe moved to another
+network (e.g. LAN -> iPhone hotspot) takes a different path from hop 1,
+and that is not a path change. The Runs page shows a **From** dropdown
+only when a target has runs from 2+ source IPs. It defaults to the newest
+run's source (and follows a new one when it appears). "All sources" puts
+a small colour tag per source under each bud.
+
+Full discovery runs get a hand-drawn magnifying glass (`lens`) on their
+bud. Quick runs push a discovery off the 24-run timeline within the
+hour, so the line under the timeline always names the target's newest
+full discovery with an "Open it" link (also on the Targets tab). An
+opened discovery older than the runs shown is added to the timeline
+between dashed gap marks until another target or source is picked.
 
 Transit likelihood (`views.edge_shares`): per edge, `crossed` = flows
 that took it, `reached` = flows that reached its source node, shown as
@@ -167,25 +182,49 @@ probe hosts instead of living only in each probe's local store.
 - Auth: per-probe API token, sent as a bearer header by
   `probe/uploader.py`.
 
-## TODO (after UI v1): group hops by provider (ASN)
+## Networks (ISP / ASN) in the path view
 
-Not in v1, but design the path view so provider boxes can be added
-without a redesign.
+Built 2026-11-10 (user chose "collapse, click to open").
 
-- Map each hop IP to its ASN / org and draw consecutive hops with the
-  same ASN inside one box (like NetPath's provider groups).
-- Lookup runs in this server, never on the probe; it's added as
-  `asn`/`org` per node in the `/graph` response at read time, so no
-  schema change / Alembic revision is needed.
-- Data source: an offline IP->ASN file (e.g. iptoasn.com or DB-IP ASN
-  Lite), refreshed weekly. Rejected for now: per-IP Team Cymru /
-  RIPEstat queries (network dependency, leaks looked-up IPs, rate
-  limits).
-- Special groups: private IPs -> "Local network", `100.64.0.0/10` ->
-  "Carrier NAT", timeouts stay in the surrounding box, unannounced ->
-  "Unknown".
-- Known limit: border routers often use the neighbour's address space,
-  so a hop near a handoff may show in the adjacent provider's box.
+- `server/asn.py` maps each router IP to its network from an offline
+  iptoasn.com file (`ip2asn-v4.tsv.gz`: range, AS number, name). The
+  server adds `isp` = `{key, asn, name}` (or null) to every hop and the
+  destination in `/graph`, at read time: no schema change, and no hop IP
+  is sent to an outside service. Rejected: per-IP Team Cymru / RIPEstat
+  queries (network dependency, leaks looked-up IPs, rate limits).
+- The file: `--asn-file` / `$PATHPROBE_ASN_FILE`, default
+  `/var/lib/pathprobe/ip2asn-v4.tsv.gz`, refreshed weekly by
+  `deploy/update-asn.sh` (`pathprobe-asn-update.timer`) and reloaded by
+  the server when its mtime changes. Without it, only the special
+  groups below are known.
+- Special groups (no file needed): `10/8`, `172.16/12`, `192.168/16`,
+  link-local, loopback -> "Private network"; `100.64.0.0/10` ->
+  "Carrier NAT". "Not routed" ranges / not in the file -> no network.
+- Page (`app.js` `ispFold`, before the wide-hop `fold`): routers of one
+  network linked to each other, plus parts of that network at
+  overlapping TTLs (parallel ECMP branches don't link to each other),
+  collapse into one node, drawn as a flower bed with name, AS, hops,
+  routers, latency entering -> leaving and loss. A network with one
+  router stays a flower. A silent hop joins a network only if every
+  router around it is in that network. The destination is never folded.
+  Click opens a network (its routers inside a dashed box with the name;
+  the name closes it); "Open all / Close all networks" in the tools, and
+  a "Network boxes" checkbox (shown while a network is open; per-viewer
+  preference in localStorage) that hides the boxes for a clean view of
+  the routers and flows.
+  Wide-hop bouquets (a TTL with 7+ routers: 3 busiest stay flowers)
+  fold the rest **per network** (`group@<ttl>@<key>`): never two
+  networks in one bouquet, a network with one leftover router keeps its
+  flower, routers with no known network aren't folded. Without any
+  network data it's one bouquet per TTL, as before.
+  Columns are packed (`TTL 3–7` heads mark folded ranges). The hop
+  table has a Network column. `tests/test_ui_js.py` runs `ispFold` in
+  Node (skipped without node; `PATHPROBE_NODE`).
+- Known limits: border routers often use the neighbour's address space,
+  so a hop near a handoff may show in the adjacent network; one company
+  with several ASNs shows as several networks (e.g. TCC AS17887 and
+  AS45667 on the real path to 8.8.8.8); internet exchange addresses are
+  often not routed and show with no network.
 
 ## Explicit non-goals for now
 

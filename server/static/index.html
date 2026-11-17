@@ -20,6 +20,10 @@
       <select id="target"></select>
       <span id="del-runs" class="del-runs" hidden></span>
     </div>
+    <div class="field" id="src-field" hidden>
+      <label for="src">From</label>
+      <select id="src"></select>
+    </div>
     <div class="meta" id="meta"></div>
   </div>
 
@@ -33,6 +37,7 @@
           <span id="tl-count"></span>
         </div>
         <div class="scroll"><svg id="timeline" viewBox="0 0 900 66" role="group" aria-label="Recent runs"></svg></div>
+        <div class="tl-disc" id="tl-disc" hidden></div>
       </div>
 
       <div class="card summary" id="summary"></div>

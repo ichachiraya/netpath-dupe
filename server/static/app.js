@@ -7,13 +7,20 @@ const REFRESH_MS = 60000;
 const state = {
   targets: [], tk: null,      // tk = "dst:port"
   runs: [], idx: null,        // timeline entries, oldest first
+  latestDisc: null,           // timeline entry of the target's newest full discovery run (any source)
+  extra: null,                // that entry, added to the timeline because it was opened while older than the runs shown
+  want: null,                 // run id to open once the runs are loaded (Targets page link)
+  src: null,                  // runs from which source IP: null = the newest run's, 'all', or an IP
+  sources: [],                // [{src, runs, last_started_at}] of this target, newest first
   graph: null,                // /graph of the selected run (all flows)
   sel: null,                  // selected node id; its flows are highlighted
   pin: null,                  // { flows, label, step? }: a clicked link or the flow stepper
   expanded: new Set(),        // merged "no reply" seeds shown per flow
   openCols: new Set(),        // TTLs whose grouped routers the viewer opened
+  openIsps: new Set(),        // networks (isp@... ids) the viewer opened
   lineMode: 'plain',          // 'plain' or 'traffic' (darkness = share of all flows)
   lineLabels: true,           // "% · +ms" on the lines
+  netBoxes: true,             // dashed box + name around an opened network
   drawn: null,                // what renderPath drew, for hover highlighting
 };
 const $ = id => document.getElementById(id);
@@ -86,7 +93,13 @@ async function init() {
   loadLinePrefs();
   renderGuide();
   window.addEventListener('hashchange', route);
-  $('target').addEventListener('change', () => { state.tk = $('target').value; state.idx = null; renderDelRuns(); loadRuns(); });
+  $('target').addEventListener('change', () => { state.tk = $('target').value; state.idx = null; state.src = null; state.sources = []; state.extra = null; state.latestDisc = null; renderDelRuns(); loadRuns(); });
+  $('src').addEventListener('change', () => {
+    const v = $('src').value;
+    state.src = state.sources.length && v === state.sources[0].src ? null : v;
+    state.idx = null; state.extra = null;
+    loadRuns();
+  });
   showState('loading', 'Loading runs', 'Fetching targets from the server.');
   try {
     await loadTargets();
@@ -151,7 +164,7 @@ function renderDelRuns(confirming = false) {
     try {
       const out = await apiSend('DELETE', `/v1/runs?${targetQuery()}`);
       await loadTargets();
-      state.idx = null; state.runs = [];
+      state.idx = null; state.runs = []; state.extra = null; state.latestDisc = null;
       route();
       $('meta').textContent = `Deleted ${plural(out.deleted_runs, 'run')} of ${keyOf(t)}.`;
       setTimeout(() => { $('meta').textContent = ''; }, 8000);
@@ -181,10 +194,12 @@ function route() {
   if (state.idx === null || !state.runs.length) loadRuns();
 }
 
-// Open the Runs page on one target (used by the Targets page).
-function openRuns(t) {
+// Open the Runs page on one target (used by the Targets page); runId =
+// open that run (its latest full discovery) instead of the newest.
+function openRuns(t, runId = null) {
+  if (state.tk !== keyOf(t)) { state.src = null; state.sources = []; state.latestDisc = null; }
   state.tk = keyOf(t);
-  state.idx = null;
+  state.idx = null; state.extra = null; state.want = runId;
   if (location.hash === '#runs') { $('target').value = state.tk; loadRuns(); }
   else location.hash = '#runs';
 }
@@ -194,11 +209,65 @@ function targetQuery() {
   return `host=${encodeURIComponent(host)}&port=${port}`;
 }
 
+// Source IP filter. A probe moved to another network (LAN -> hotspot)
+// has runs from several source IPs, and their paths differ from hop 1,
+// so by default only the newest run's source is shown; the page follows
+// a new source when one appears. The server compares each run only with
+// runs from the same source either way.
+function shownSrc() {
+  if (state.src === 'all') return null;
+  if (state.src) return state.src;
+  return state.sources.length > 1 ? state.sources[0].src : null;
+}
+const srcName = s => (s === '0.0.0.0' ? '0.0.0.0 (no route)' : s);
+const srcClass = s => `s${Math.max(0, state.sources.findIndex(x => x.src === s)) % 4}`;
+
+async function fetchRuns() {
+  const base = `/v1/runs?${targetQuery()}&limit=${RUNS_SHOWN}`;
+  const q = s => (s ? `&src=${encodeURIComponent(s)}` : '');
+  const asked = shownSrc();
+  let body = await api(base + q(asked));
+  state.sources = body.sources || [];
+  if (state.src && state.src !== 'all' && !state.sources.some(x => x.src === state.src)) state.src = null;
+  if (shownSrc() !== asked) body = await api(base + q(shownSrc()));  // first load, or a new source showed up
+  renderSrcSelect();
+  state.latestDisc = body.latest_discovery || null;
+  return withExtra(body.runs);
+}
+
+// The opened discovery run stays on the timeline (marked as not one of
+// the last runs) until another target or source is picked.
+function withExtra(runs) {
+  const x = state.extra;
+  if (!x || runs.some(r => r.id === x.id)) return runs;
+  return [...runs, { ...x, extra: true }].sort((a, b) => when(a.started_at) - when(b.started_at) || a.id - b.id);
+}
+
+// Jump to a run's timeline entry, adding it to the timeline if needed.
+async function openEntry(entry) {
+  let i = state.runs.findIndex(r => r.id === entry.id);
+  if (i < 0) {
+    state.extra = entry;
+    state.runs = withExtra(state.runs);
+    i = state.runs.findIndex(r => r.id === entry.id);
+  }
+  await selectRun(i);
+}
+
+function renderSrcSelect() {
+  const list = state.sources;
+  $('src-field').hidden = list.length < 2;
+  if (list.length < 2) return;
+  $('src').innerHTML = list.map((x, i) => `<option value="${esc(x.src)}">${esc(srcName(x.src))} · ${plural(x.runs, 'run')}${i === 0 ? ' · newest' : ''}</option>`).join('')
+    + '<option value="all">All sources</option>';
+  $('src').value = state.src === 'all' ? 'all' : shownSrc();
+}
+
 async function loadRuns() {
   if (!state.tk) return;
   $('target').value = state.tk;
   try {
-    state.runs = (await api(`/v1/runs?${targetQuery()}&limit=${RUNS_SHOWN}`)).runs;
+    state.runs = await fetchRuns();
   } catch (e) {
     showState('error', "Couldn't load runs", `${esc(e.message)}.`);
     return;
@@ -218,6 +287,10 @@ async function loadRuns() {
     }
     return;
   }
+  const want = state.want;
+  state.want = null;
+  const wanted = want != null && (state.runs.find(r => r.id === want) || (state.latestDisc && state.latestDisc.id === want ? state.latestDisc : null));
+  if (wanted) { await openEntry(wanted); return; }
   await selectRun(state.runs.length - 1);
 }
 
@@ -230,7 +303,7 @@ async function refresh() {
   const selectedId = cur() && cur().id;
   const wasLatest = state.idx === state.runs.length - 1;
   let runs;
-  try { runs = (await api(`/v1/runs?${targetQuery()}&limit=${RUNS_SHOWN}`)).runs; } catch (e) { return; }
+  try { runs = await fetchRuns(); } catch (e) { return; }
   if (!runs.length) return;
   const changed = runs[runs.length - 1].id !== state.runs[state.runs.length - 1].id;
   state.runs = runs;
@@ -243,7 +316,7 @@ async function refresh() {
 }
 
 async function selectRun(i) {
-  state.idx = i; state.sel = null; state.pin = null; state.graph = null; state.expanded = new Set(); state.openCols = new Set();
+  state.idx = i; state.sel = null; state.pin = null; state.graph = null; state.expanded = new Set(); state.openCols = new Set(); state.openIsps = new Set();
   renderTimeline();
   renderMeta();
   const run = cur();
@@ -275,26 +348,42 @@ const totalFlows = () => (state.graph ? state.graph.sports.length : 0);
 const countLabel = (x, y) => (x < 10 && y < 10 ? `${x}/${y}` : String(x));
 
 // Wide hops: a TTL with more than GROUP_OVER routers keeps its GROUP_KEEP
-// busiest and folds the rest into one "group" node (a bouquet), unless
-// the viewer opened that TTL. Links into and out of the folded routers
-// merge; their x of y is recounted against the group.
+// busiest and folds the rest into "group" nodes (bouquets), one per
+// network: routers of different networks are never folded together, a
+// network with one router left keeps it as a flower, and routers with no
+// known network aren't folded. Without any network data (no ASN file and
+// no private addresses) the rest of the TTL is one bouquet, as before.
+// Unless the viewer opened that TTL. Links into and out of the folded
+// routers merge; their x of y is recounted against the group.
 const GROUP_OVER = 6, GROUP_KEEP = 3;
 const HEALTH_RANK = { ok: 0, off: 1, rl: 1, warn: 2, loss: 3 };
 function fold(G, open = new Set()) {
+  const netAware = G.nodes.some(n => n.isp);
   const cols = new Map();
   for (const n of G.nodes) if (n.kind === 'hop') { if (!cols.has(n.ttl)) cols.set(n.ttl, []); cols.get(n.ttl).push(n); }
   const into = new Map(), groups = new Map();
   for (const [ttl, list] of cols) {
     if (list.length <= GROUP_OVER || open.has(ttl)) continue;
     const rest = list.slice().sort((a, b) => b.flows.length - a.flows.length || ipCmp(a.ip, b.ip)).slice(GROUP_KEEP);
-    const g = {
-      id: `group@${ttl}`, kind: 'group', ttl, ttls: [ttl], ip: null, members: rest, rate_limited: false,
-      flows: [...new Set(rest.flatMap(n => n.flows))],
-      health: rest.reduce((w, n) => (HEALTH_RANK[n.health] > HEALTH_RANK[w] ? n.health : w), 'ok'),
-      sent: rest.reduce((a, n) => a + n.sent, 0), received: rest.reduce((a, n) => a + n.received, 0),
-    };
-    rest.forEach(n => into.set(n.id, g.id));
-    groups.set(g.id, g);
+    const byNet = new Map();
+    for (const n of rest) {
+      const k = netAware ? ispKey(n) : '';
+      if (k === null) continue;  // unknown network: stays a flower
+      if (!byNet.has(k)) byNet.set(k, []);
+      byNet.get(k).push(n);
+    }
+    for (const [k, members] of byNet) {
+      if (members.length < 2) continue;
+      const g = {
+        id: k ? `group@${ttl}@${k}` : `group@${ttl}`, kind: 'group', ttl, ttls: [ttl], ip: null, members, rate_limited: false,
+        isp: k ? members[0].isp : null,
+        flows: [...new Set(members.flatMap(n => n.flows))],
+        health: members.reduce((w, n) => (HEALTH_RANK[n.health] > HEALTH_RANK[w] ? n.health : w), 'ok'),
+        sent: members.reduce((a, n) => a + n.sent, 0), received: members.reduce((a, n) => a + n.received, 0),
+      };
+      members.forEach(n => into.set(n.id, g.id));
+      groups.set(g.id, g);
+    }
   }
   if (!groups.size) return { graph: G, groups };
   const nodes = G.nodes.filter(n => !into.has(n.id)).concat([...groups.values()]);
@@ -317,12 +406,135 @@ function fold(G, open = new Set()) {
   return { graph: { ...G, nodes, edges: [...edges.values()] }, groups };
 }
 
-// The graph as drawn: wide hops folded (unless opened), and merged
+// Networks (ISP / ASN, server/asn.py). Routers of one network that are
+// linked to each other (consecutive hops) collapse into one "isp" node
+// (a flower bed), unless the viewer opened it; then its routers are
+// drawn inside a box with the network's name. A silent hop joins a
+// network when every router around it is in that network. A network
+// with a single router stays a plain flower (its name is in the hover).
+const ispKey = n => (n && n.isp ? n.isp.key : null);
+function seedIsps(G) {
+  const byId = new Map(G.nodes.map(n => [n.id, n]));
+  const prev = new Map(), next = new Map();
+  for (const e of G.edges) {
+    if (!next.has(e.src)) next.set(e.src, []); next.get(e.src).push(e.dst);
+    if (!prev.has(e.dst)) prev.set(e.dst, []); prev.get(e.dst).push(e.src);
+  }
+  const around = (id, adj) => {  // nearest answering nodes, through silent ones
+    const out = [], seen = new Set([id]), todo = [...(adj.get(id) || [])];
+    while (todo.length) {
+      const k = todo.pop();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const n = byId.get(k);
+      if (n && n.kind === 'seed') todo.push(...(adj.get(k) || []));
+      else out.push(n);
+    }
+    return out;
+  };
+  const out = new Map();
+  for (const n of G.nodes) {
+    if (n.kind !== 'seed') continue;
+    const before = around(n.id, prev), after = around(n.id, next);
+    if (!before.length || !after.length) continue;
+    const keys = new Set([...before, ...after].map(ispKey));
+    if (keys.size === 1 && !keys.has(null)) out.set(n.id, before[0].isp);
+  }
+  return out;
+}
+function ispFold(G, open = new Set()) {
+  const groups = new Map();
+  if (!G.nodes.some(n => n.isp)) return { graph: G, groups };
+  const sIsp = seedIsps(G);
+  const isp = n => (n.kind === 'hop' ? n.isp : n.kind === 'seed' ? sIsp.get(n.id) || null : null);
+  const parent = new Map();
+  const find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
+  for (const n of G.nodes) if (isp(n)) parent.set(n.id, n.id);
+  const byId = new Map(G.nodes.map(n => [n.id, n]));
+  for (const e of G.edges) {
+    const a = byId.get(e.src), b = byId.get(e.dst);
+    if (a && b && parent.has(a.id) && parent.has(b.id) && isp(a).key === isp(b).key) parent.set(find(a.id), find(b.id));
+  }
+  // ECMP: a network's parallel branches don't link to each other, so
+  // parts of one network at overlapping TTLs are merged into one group.
+  const ttlsOf = n => (n.ttls && n.ttls.length ? n.ttls : [n.ttl]);
+  const parts = new Map();
+  for (const id of parent.keys()) { const r = find(id); if (!parts.has(r)) parts.set(r, []); parts.get(r).push(byId.get(id)); }
+  const byKey = new Map();
+  for (const list of parts.values()) {
+    const k = isp(list[0]).key, all = list.flatMap(ttlsOf);
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push({ list, lo: Math.min(...all), hi: Math.max(...all) });
+  }
+  const comps = [];
+  for (const ps of byKey.values()) {
+    ps.sort((a, b) => a.lo - b.lo);
+    let cur = null;
+    for (const p of ps) {
+      if (cur && p.lo <= cur.hi) { cur.list.push(...p.list); cur.hi = Math.max(cur.hi, p.hi); } else { cur = { ...p, list: [...p.list] }; comps.push(cur); }
+    }
+  }
+  const into = new Map();
+  for (const { list } of comps) {
+    const hops = list.filter(n => n.kind === 'hop');
+    if (hops.length < 2) continue;
+    const ttls = [...new Set(list.flatMap(n => n.ttls && n.ttls.length ? n.ttls : [n.ttl]))].sort((a, b) => a - b);
+    const info = isp(hops[0]);
+    const id = `isp@${info.key}@${ttls[0]}`;
+    const hopTtls = hops.map(n => n.ttl), lo = Math.min(...hopTtls), hi = Math.max(...hopTtls);
+    const rttAt = t => { const v = hops.filter(n => n.ttl === t && n.rtt_avg_ms != null).map(n => n.rtt_avg_ms); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+    const sent = hops.reduce((a, n) => a + n.sent, 0), received = hops.reduce((a, n) => a + n.received, 0);
+    const g = {
+      id, kind: 'isp', isp: info, ip: null, ttl: ttls[0], ttls, members: list, routers: hops.length,
+      ips: new Set(hops.map(n => n.ip)).size, open: open.has(id),
+      flows: [...new Set(list.flatMap(n => n.flows))], sent, received,
+      loss_pct: sent ? Math.round(1000 * (sent - received) / sent) / 10 : null,
+      rate_limited: hops.some(n => n.rate_limited), silent: list.length - hops.length,
+      health: hops.reduce((w, n) => (HEALTH_RANK[n.health] > HEALTH_RANK[w] ? n.health : w), 'ok'),
+      rtt_in_ms: rttAt(lo), rtt_out_ms: rttAt(hi),
+    };
+    groups.set(id, g);
+    if (!g.open) list.forEach(n => into.set(n.id, id));
+  }
+  if (!into.size) return { graph: G, groups };
+  const nodes = G.nodes.filter(n => !into.has(n.id)).concat([...groups.values()].filter(g => !g.open));
+  const nb = new Map(nodes.map(n => [n.id, n]));
+  const edges = new Map();
+  for (const e of G.edges) {
+    const a = into.get(e.src) || e.src, b = into.get(e.dst) || e.dst, k = `${a}>${b}`;
+    if (a === b) continue;  // inside one collapsed network
+    if (a === e.src && b === e.dst) { edges.set(k, e); continue; }
+    if (!edges.has(k)) edges.set(k, { src: a, dst: b, flows: [], silent: false, merged: true });
+    const m = edges.get(k);
+    m.silent = m.silent || e.silent;
+    for (const s of e.flows) if (!m.flows.includes(s)) m.flows.push(s);
+  }
+  for (const e of edges.values()) {
+    if (!e.merged) continue;
+    const from = nb.get(e.src);
+    e.crossed = e.flows.length;
+    e.reached = from.kind === 'src' ? G.share_flows : from.flows.length;
+    e.share = G.share_flows && e.reached ? Math.min(1, e.crossed / e.reached) : null;
+  }
+  return { graph: { ...G, nodes, edges: [...edges.values()] }, groups };
+}
+const ispName = i => (i ? (i.asn ? `${i.name} · AS${i.asn}` : i.name) : '');
+const clip = (s, k) => (s.length > k ? `${s.slice(0, k - 1)}…` : s);
+// The networks fold, then wide hops fold inside what's left.
+const netGraph = () => ispFold(state.graph, state.openIsps).graph;
+function openIsp(id, on) {
+  if (id == null) { if (on) ispFold(state.graph).groups.forEach((g, k) => state.openIsps.add(k)); else state.openIsps.clear(); }
+  else if (on) state.openIsps.add(id); else state.openIsps.delete(id);
+  state.sel = null; state.pin = null;
+  redrawPath();
+}
+
+// The graph as drawn: networks and wide hops folded (unless opened), and merged
 // "no reply" seeds that are expanded replaced by one seed per flow
 // (their members), with links touching them split per flow.
 function view() {
   if (!state.graph) return null;
-  const G = fold(state.graph, state.openCols).graph;
+  const G = fold(netGraph(), state.openCols).graph;
   if (!state.expanded.size) return G;
   const memberOf = new Map();  // `${seedId}|${sport}` -> member node
   const nodes = [];
@@ -387,12 +599,19 @@ function renderTimeline() {
   const svg = $('timeline');
   svg.innerHTML = '';
   const list = state.runs, step = Math.min(36, 860 / Math.max(list.length, 1));
+  const shown = list.filter(r => !r.extra);
+  // "All sources": a small coloured tag under each bud says which source IP it ran from.
+  const tagged = state.src === 'all' && state.sources.length > 1;
   list.forEach((run, i) => {
     const x = 26 + i * step;
     const g = el('g', { class: 'budbtn', tabindex: 0, role: 'button', 'aria-label': `Run at ${fullTime(run.started_at)}, ${run.label}`, 'aria-pressed': i === state.idx }, svg);
-    el('title', {}, g).textContent = `${fullTime(run.started_at)} · ${run.label}`;
+    el('title', {}, g).textContent = `${fullTime(run.started_at)} · ${run.label}${tagged || run.extra ? ` · from ${srcName(run.src)}` : ''}${run.extra ? ` · not one of the last ${shown.length} runs` : ''}`;
     el('rect', { x: x - step / 2 + 2, y: 2, width: step - 4, height: 40, rx: 6, class: 'ring' }, g);
+    if (tagged) el('rect', { x: x - Math.min(7, step / 2 - 4), y: 34, width: Math.min(14, step - 8), height: 4, rx: 2, class: `srctag ${srcClass(run.src)}` }, g);
     bud(g, x, 14, run.status, 1, 300 + (run.id % 997));
+    if (run.mode === 'full') lens(g, x + 6, 25, .8, 61 + (run.id % 97));
+    // Gap marks: runs between this one and its neighbours aren't shown.
+    if (run.extra) for (const dx of [-step / 2, step / 2]) el('line', { x1: x + dx, y1: 4, x2: x + dx, y2: 40, class: 'tl-gap' }, svg);
     if (i === state.idx) el('path', { d: `M${x - 5} 49 L${x} 43 L${x + 5} 49 Z`, class: 'caret' }, svg);
     const open = () => selectRun(i);
     g.addEventListener('click', open);
@@ -401,9 +620,29 @@ function renderTimeline() {
   const marks = [...new Set([0, Math.floor((list.length - 1) / 2), list.length - 1])];
   marks.forEach(i => text(svg, 26 + i * step, 62, hhmm(list[i].started_at), 'lbl'));
   const c = { ok: 0, warn: 0, loss: 0, off: 0 };
-  list.forEach(r => c[r.status]++);
-  $('tl-head').innerHTML = `<b>Last ${list.length} runs</b> · one bud per run · pick a bud to open that run`;
+  shown.forEach(r => c[r.status]++);
+  const from = shownSrc();
+  $('tl-head').innerHTML = `<b>Last ${shown.length} runs</b>${from ? ` from <span class="srclegend">${esc(srcName(from))}</span>` : ''} · one bud per run · pick a bud to open that run`
+    + (tagged ? `<br><span class="srclegend">${state.sources.map(x => `<i class="srckey ${srcClass(x.src)}"></i>${esc(srcName(x.src))}`).join('')}</span> · each run is compared only with runs from the same source` : '');
   $('tl-count').textContent = `${c.ok} clean · ${c.warn} with warnings · ${c.loss} not reached · ${c.off} probe offline`;
+  renderDiscLine();
+}
+
+// Under the timeline: the target's newest full discovery, one click away
+// however many Quick runs came after it.
+function renderDiscLine() {
+  const box = $('tl-disc'), d = state.latestDisc;
+  box.hidden = !d;
+  if (!d) { box.innerHTML = ''; return; }
+  const open = cur() && cur().id === d.id;
+  const from = state.sources.length > 1 && d.src !== shownSrc() ? ` · from <span class="mono">${esc(srcName(d.src))}</span>` : '';
+  box.innerHTML = `<span><b>Latest full discovery</b>: run #${d.id} · ${esc(ago(d.started_at))} · ${esc(d.label)}${from}</span>`
+    + (open ? '<span>· showing it</span>' : '<button type="button" class="linkbtn">Open it</button>');
+  const svg = el('svg', { viewBox: '0 0 18 18', 'aria-hidden': 'true' });
+  lens(svg, 7, 7, 1.15, 61 + (d.id % 97));
+  box.prepend(svg);
+  const btn = box.querySelector('button');
+  if (btn) btn.addEventListener('click', () => openEntry(d));
 }
 
 function renderRun(animate) {
@@ -467,7 +706,7 @@ function renderFlows() {
   else {
     const n = view().nodes.find(m => m.id === state.sel);
     where = state.sel === '__droop' ? 'flows that ended without reaching it'
-      : `flows through ${n && n.ip ? n.ip : n && n.kind === 'group' ? `${n.members.length} grouped routers` : `TTL ${n ? n.ttl : '?'}`}`;
+      : `flows through ${n && n.ip ? n.ip : n && n.kind === 'group' ? `${n.members.length} grouped routers` : n && n.kind === 'isp' ? ispName(n.isp) : `TTL ${n ? n.ttl : '?'}`}`;
   }
   box.innerHTML = `<span class="hint-s">Showing <b>${focus.size} of ${totalFlows()}</b>: ${esc(where)}</span> <button type="button" class="linkbtn" id="show-all">Show all</button>`;
   $('show-all').addEventListener('click', () => { state.pin = null; state.sel = null; redrawPath(); });
@@ -478,7 +717,8 @@ function renderTools() {
   const box = $('path-tools');
   if (!state.graph) { box.innerHTML = ''; return; }
   const merged = state.graph.nodes.filter(isMerged);
-  const grouped = fold(state.graph).groups.size;
+  const grouped = fold(netGraph()).groups.size;
+  const nets = ispFold(state.graph).groups.size;
   box.innerHTML = `
     <span class="tools-l">Lines</span>
     <span class="seg-s" role="group" aria-label="Line style">
@@ -487,22 +727,27 @@ function renderTools() {
     </span>
     <label class="tools-c"><input type="checkbox" id="line-labels" ${state.lineLabels ? 'checked' : ''}> % and latency on lines</label>
     ${merged.length ? `<button type="button" class="linkbtn" data-seeds="1">Expand all no-reply hops</button>${state.expanded.size ? ' <button type="button" class="linkbtn" data-seeds="0">Collapse all</button>' : ''}` : ''}
-    ${grouped && state.openCols.size ? '<button type="button" class="linkbtn" id="refold">Fold wide hops again</button>' : ''}`;
+    ${grouped && state.openCols.size ? '<button type="button" class="linkbtn" id="refold">Fold wide hops again</button>' : ''}
+    ${nets ? `<button type="button" class="linkbtn" data-nets="1">Open all networks</button>${state.openIsps.size ? ` <button type="button" class="linkbtn" data-nets="0">Close all networks</button>
+      <label class="tools-c" title="Untick to see only the routers and flows of opened networks"><input type="checkbox" id="net-boxes" ${state.netBoxes ? 'checked' : ''}> Network boxes</label>` : ''}` : ''}`;
   box.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => { state.lineMode = b.dataset.mode; saveLinePrefs(); redrawPath(); }));
   $('line-labels').addEventListener('change', e => { state.lineLabels = e.target.checked; saveLinePrefs(); redrawPath(); });
   box.querySelectorAll('[data-seeds]').forEach(b => b.addEventListener('click', () =>
     setExpanded(b.dataset.seeds === '1' ? merged.map(n => n.id) : [...state.expanded], b.dataset.seeds === '1')));
   if ($('refold')) $('refold').addEventListener('click', () => openGroup(null, false));
+  if ($('net-boxes')) $('net-boxes').addEventListener('change', e => { state.netBoxes = e.target.checked; saveLinePrefs(); redrawPath(); });
+  box.querySelectorAll('[data-nets]').forEach(b => b.addEventListener('click', () => openIsp(null, b.dataset.nets === '1')));
 }
 // Line style is a per-viewer preference; works without storage too.
 function saveLinePrefs() {
-  try { localStorage.setItem('pathprobe-lines', JSON.stringify({ mode: state.lineMode, labels: state.lineLabels })); } catch (e) { /* no storage */ }
+  try { localStorage.setItem('pathprobe-lines', JSON.stringify({ mode: state.lineMode, labels: state.lineLabels, netBoxes: state.netBoxes })); } catch (e) { /* no storage */ }
 }
 function loadLinePrefs() {
   try {
     const p = JSON.parse(localStorage.getItem('pathprobe-lines') || '{}');
     if (p.mode === 'plain' || p.mode === 'traffic') state.lineMode = p.mode;
     if (typeof p.labels === 'boolean') state.lineLabels = p.labels;
+    if (typeof p.netBoxes === 'boolean') state.netBoxes = p.netBoxes;
   } catch (e) { /* no storage */ }
 }
 
@@ -573,7 +818,8 @@ let COLW = 150;
 const X0 = 60, TOP = 50, ROWH = 112, SEEDH = 60, SMALLH = 62, GROUPH = 96, MIN_H = 330;
 // A router with 1/8 of the flows or fewer (2 of 16) is drawn small.
 const isSmall = n => n.kind === 'hop' && n.flows.length <= Math.max(1, totalFlows() / 8);
-const rowH = n => (n.kind === 'seed' ? SEEDH : n.kind === 'group' ? GROUPH : isSmall(n) ? SMALLH : ROWH);
+const ISPH = 104;
+const rowH = n => (n.kind === 'seed' ? SEEDH : n.kind === 'group' ? GROUPH : n.kind === 'isp' ? ISPH : isSmall(n) ? SMALLH : ROWH);
 let lastClick = { id: null, t: 0 };
 
 // Columns by TTL; inside a column, nodes ordered by where their
@@ -605,15 +851,15 @@ function layout(G) {
       };
       const b = new Map(list.map(n => [n.id, bary(n)]));
       list.sort((p, q) => b.get(p.id) - b.get(q.id));
-      const gi = list.findIndex(n => n.kind === 'group');
-      if (gi >= 0) { const [g] = list.splice(gi, 1); list.splice(Math.floor(list.length / 2), 0, g); }
+      const gs = list.filter(n => n.kind === 'group');
+      if (gs.length) { const rest = list.filter(n => n.kind !== 'group'); const mid = Math.floor(rest.length / 2); list.splice(0, list.length, ...rest.slice(0, mid), ...gs, ...rest.slice(mid)); }
       list.forEach((n, j) => y.set(n.id, (j + .5) / list.length));
     }
   }
   const pos = new Map();
   for (const [ttl, list] of cols) {
     let yy = TOP + (H - colH(list)) / 2;
-    for (const n of list) { pos.set(n.id, [X0 + ttl * COLW, yy + rowH(n) / 2]); yy += rowH(n); }
+    for (const n of list) { pos.set(n.id, [X0 + keys.indexOf(ttl) * COLW, yy + rowH(n) / 2]); yy += rowH(n); }
   }
   return { pos, H, cols, keys };
 }
@@ -629,7 +875,7 @@ function linkPorts(G, pos, width) {
     if (!inn.has(e.dst)) inn.set(e.dst, []); inn.get(e.dst).push(e);
   }
   const byId = new Map(G.nodes.map(n => [n.id, n]));
-  const room = id => { const n = byId.get(id); return !n ? 30 : n.kind === 'seed' ? 10 : isSmall(n) ? 20 : 32; };
+  const room = id => { const n = byId.get(id); return !n ? 30 : n.kind === 'seed' ? 10 : n.kind === 'isp' ? 26 : isSmall(n) ? 20 : 32; };
   const off = new Map();
   const stack = (list, far, side, r) => {
     list.sort((a, b) => pos.get(a[far])[1] - pos.get(b[far])[1]);
@@ -647,6 +893,28 @@ const LINE_W = 3.5;
 const SHADE_LO = [211, 230, 204], SHADE_HI = [44, 99, 36];
 const shade = t => `rgb(${SHADE_LO.map((lo, i) => Math.round(lo + (SHADE_HI[i] - lo) * Math.max(0, Math.min(1, t)))).join(',')})`;
 
+// An opened network: a soft box behind its routers with its name; the
+// name closes it again.
+function drawNetBoxes(svg, G, pos) {
+  const layer = el('g', { class: 'net-boxes' }, svg);
+  for (const net of ispFold(state.graph, state.openIsps).groups.values()) {
+    if (!net.open) continue;
+    const ids = new Set(net.members.map(m => m.id));
+    const pts = G.nodes.filter(n => pos.has(n.id) && (ids.has(n.id) || ids.has(n.group) || (n.kind === 'group' && n.members.some(m => ids.has(m.id)))))
+      .map(n => pos.get(n.id));
+    if (!pts.length) continue;
+    const x0 = Math.min(...pts.map(p => p[0])) - 56, x1 = Math.max(...pts.map(p => p[0])) + 56;
+    const y0 = Math.min(...pts.map(p => p[1])) - 52, y1 = Math.max(...pts.map(p => p[1])) + 60;
+    const g = el('g', { class: 'net-box', tabindex: 0, role: 'button', 'aria-label': `${ispName(net.isp)}, opened, press to close` }, layer);
+    el('rect', { x: x0, y: y0, width: x1 - x0, height: y1 - y0, rx: 14, class: 'net-area' }, g);
+    const t = text(g, x0 + 10, y0 + 14, `${clip(ispName(net.isp), 40)}  ·  close`, 'lbl-net', 'start');
+    el('title', {}, t).textContent = `${ispName(net.isp)}: click to fold it into one node again`;
+    const close = () => openIsp(net.id, false);
+    t.addEventListener('click', close);
+    g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); close(); } });
+  }
+}
+
 function renderPath(animate) {
   const body = $('path-body'), run = cur();
   body.innerHTML = '';
@@ -663,7 +931,7 @@ function renderPath(animate) {
   // Positions come from the folded, collapsed graph, so expanding a seed
   // or opening a wide hop only grows its own column: its members stack
   // down from where it was, and the nodes below it move down.
-  const base = withDroop(fold(state.graph).graph, run);
+  const base = withDroop(fold(netGraph()).graph, run);
   const G = withDroop(view(), run);
   const total = totalFlows();
   const byId = new Map(G.nodes.map(n => [n.id, n]));
@@ -687,23 +955,26 @@ function renderPath(animate) {
     }
     bottom = Math.max(bottom, TOP + L.H + shift);
   }
-  const keys = [...new Set(G.nodes.map(n => n.ttl))].sort((a, b) => a - b);
-  const W = X0 + Math.max(...keys) * COLW + 90, HH = bottom + 46;
+  const keys = L.keys, colX = ttl => X0 + keys.indexOf(ttl) * COLW;
+  const W = colX(keys[keys.length - 1]) + 90, HH = bottom + 46;
   const wrap = document.createElement('div');
   wrap.className = 'path-scroll';
   body.appendChild(wrap);
   const svg = el('svg', { id: 'path', width: W, height: HH, viewBox: `0 0 ${W} ${HH}`, role: 'img', 'aria-label': `Path from this probe to ${run.dst}` }, wrap);
   svg.classList.add(state.lineMode === 'traffic' ? 'traffic' : 'plain');
-  for (const ttl of keys) {
+  keys.forEach((ttl, i) => {
     const kind = (G.nodes.find(n => n.ttl === ttl) || {}).kind;
-    text(svg, X0 + ttl * COLW, 16, ttl === 0 ? 'PROBE' : kind === 'droop' ? 'DESTINATION' : `TTL ${ttl}`, 'lbl-head');
-  }
+    // A collapsed network spans several TTLs: the next column starts after it.
+    const upto = kind === 'droop' || i === keys.length - 1 ? ttl : keys[i + 1] - 1;
+    text(svg, colX(ttl), 16, ttl === 0 ? 'PROBE' : kind === 'droop' ? 'DESTINATION' : upto > ttl ? `TTL ${ttl}–${upto}` : `TTL ${ttl}`, 'lbl-head');
+  });
+  if (state.netBoxes) drawNetBoxes(svg, G, pos);
 
   const drawn = { links: [], labels: [], nodes: [] };
   state.drawn = drawn;
   const ports = linkPorts(G, pos, LINE_W);
-  const outX = n => (n.kind === 'src' ? 30 : n.kind === 'seed' ? 9 : n.kind === 'group' ? 26 : isSmall(n) ? 15 : 22);
-  const inX = n => (n.kind === 'seed' ? 9 : n.kind === 'dest' ? 34 : n.kind === 'droop' ? 16 : n.kind === 'group' ? 26 : isSmall(n) ? 15 : 22);
+  const outX = n => (n.kind === 'src' ? 30 : n.kind === 'seed' ? 9 : n.kind === 'group' ? 26 : n.kind === 'isp' ? 38 : isSmall(n) ? 15 : 22);
+  const inX = n => (n.kind === 'seed' ? 9 : n.kind === 'dest' ? 34 : n.kind === 'droop' ? 16 : n.kind === 'group' ? 26 : n.kind === 'isp' ? 38 : isSmall(n) ? 15 : 22);
   const lines = el('g', {}, svg);
   const labelLayer = el('g', { class: 'link-labels' }, svg);
   const toLabel = [];
@@ -777,8 +1048,15 @@ function renderPath(animate) {
     } else if (n.kind === 'group') {
       el('circle', { cx: x, cy: y, r: 30, class: 'ring' }, g);
       bouquet(art, x, y, { count: n.members.length, health: n.health, seed: sd });
-      labelText(g, x, y + 34, `${n.members.length} more routers`, 'lbl-ip');
+      labelText(g, x, y + 34, n.isp ? `${n.members.length} more · ${clip(n.isp.name, 16)}` : `${n.members.length} more routers`, 'lbl-ip');
       labelText(g, x, y + 46, `${plural(n.flows.length, 'flow')} · click to open`, 'lbl');
+    } else if (n.kind === 'isp') {
+      el('rect', { x: x - 42, y: y - 24, width: 84, height: 46, rx: 10, class: 'ring' }, g);
+      bed(art, x, y, { count: n.routers, health: n.health, seed: sd });
+      labelText(g, x, y + 36, clip(n.isp.name, 24), 'lbl-ip');
+      labelText(g, x, y + 48, `${n.isp.asn ? `AS${n.isp.asn} · ` : ''}${plural(n.ttls.length, 'hop')} · ${plural(n.ips, 'router')}`, 'lbl');
+      const lost = n.sent - n.received;
+      labelText(g, x, y + 60, `${ms(n.rtt_in_ms)}→${ms(n.rtt_out_ms)} ms${lost ? ` · ${pctOf(n)}${n.rate_limited ? ' rl?' : ''}` : ''}`, lc);
     } else if (n.kind === 'seed') {
       el('circle', { cx: x, cy: y, r: 14, class: 'ring' }, g);
       seed(art, x, y, .85, sd, n.rate_limited);
@@ -803,7 +1081,7 @@ function renderPath(animate) {
       g.addEventListener('mouseenter', () => hover(new Set(n.flows)));
       g.addEventListener('mouseleave', () => hover(null));
     }
-    const pick = () => (n.kind === 'group' ? openGroup(n.ttl, true) : select(n.id));
+    const pick = () => (n.kind === 'group' ? openGroup(n.ttl, true) : n.kind === 'isp' ? openIsp(n.id, true) : select(n.id));
     // Two clicks on the same seed within 400 ms expand / collapse it.
     // Timed by hand: the first click redraws the path, so the browser's
     // own dblclick may never reach the new element.
@@ -880,9 +1158,15 @@ function select(id) {
   // A table row for an expanded group selects its first member.
   const g = id && state.graph.nodes.find(n => n.id === id);
   if (g && g.members && state.expanded.has(id)) id = g.members[0].id;
+  // A router inside a collapsed network: open the network first.
+  if (id && !view().nodes.some(n => n.id === id)) {
+    for (const net of ispFold(state.graph, state.openIsps).groups.values()) {
+      if (!net.open && net.members.some(m => m.id === id || (m.members || []).some(x => x.id === id))) state.openIsps.add(net.id);
+    }
+  }
   // A router folded into a wide hop's group: open that hop first.
   if (id && !view().nodes.some(n => n.id === id)) {
-    for (const grp of fold(state.graph, state.openCols).groups.values()) {
+    for (const grp of fold(netGraph(), state.openCols).groups.values()) {
       if (grp.members.some(m => m.id === id)) state.openCols.add(grp.ttl);
     }
   }
@@ -913,7 +1197,8 @@ function linkText(run, b, e) {
   if (e.silent) flows += ' · next to a hop that didn\'t answer: the split is a best guess';
   if (b.kind === 'droop') return `${run.dst} not reached · ${flows}`;
   if (b.kind === 'seed') return `No reply at TTL ${b.ttl}${b.rate_limited ? ', probably ICMP rate limiting' : ''} · ${flows}`;
-  if (b.kind === 'group') return `${b.members.length} grouped routers · ${flows} · click the bouquet to open`;
+  if (b.kind === 'group') return `${b.members.length} grouped routers${b.isp ? ` of ${ispName(b.isp)}` : ''} · ${flows} · click the bouquet to open`;
+  if (b.kind === 'isp') return `into ${ispName(b.isp)} · ${flows} · click the bed to open`;
   const name = b.kind === 'dest' ? `${b.ip} (destination)` : b.ip;
   if (b.health === 'ok') return `${name}: answered all ${b.sent} probes · ${flows}`;
   const got = `${b.received} of ${b.sent} answered`;
@@ -924,6 +1209,7 @@ function linkText(run, b, e) {
 function nodeLabel(run, n) {
   if (n.kind === 'src') return 'This probe';
   if (n.kind === 'group') return `TTL ${n.ttl}, ${n.members.length} grouped routers, ${n.flows.length} flows`;
+  if (n.kind === 'isp') return `${ispName(n.isp)}, TTL ${n.ttls[0]} to ${n.ttls[n.ttls.length - 1]}, ${n.ips} routers, ${n.flows.length} flows, press to open`;
   if (n.kind === 'droop') return `${run.dst} not reached`;
   if (n.kind === 'seed') return `TTL ${n.ttl}, no reply`;
   return `TTL ${n.ttl}, ${n.ip}, ${n.received} of ${n.sent} answered`;
@@ -934,14 +1220,26 @@ function nodeTitle(run, n, total) {
   const flows = `Flows through it: ${n.flows.length} of ${total}`;
   const pick = 'Click to highlight its flows';
   if (n.kind === 'src') return `This probe (${run.src || ''})\n${total} flows start here`;
-  if (n.kind === 'group') return `${n.members.length} routers at TTL ${n.ttl} with few flows each:\n${n.members.map(m => `${m.ip} (${m.flows.length})`).join('\n')}\n${flows}\nClick to show them`;
+  if (n.kind === 'group') return `${n.members.length} routers${n.isp ? ` of ${ispName(n.isp)}` : ''} at TTL ${n.ttl} with few flows each:\n${n.members.map(m => `${m.ip} (${m.flows.length})`).join('\n')}\n${flows}\nClick to show them`;
+  if (n.kind === 'isp') {
+    const ips = [...new Set(n.members.filter(m => m.ip).map(m => m.ip))];
+    return [
+      ispName(n.isp),
+      `TTL ${n.ttls[0]}–${n.ttls[n.ttls.length - 1]} · ${plural(n.ips, 'router')}${n.silent ? ` · ${n.silent} silent hop${n.silent > 1 ? 's' : ''}` : ''}`,
+      `Latency entering → leaving: ${ms(n.rtt_in_ms)} → ${ms(n.rtt_out_ms)} ms`,
+      `Loss: ${pctOf(n)} (${n.received} of ${n.sent} answered)${n.rate_limited && n.received < n.sent ? ', probably ICMP rate limiting' : ''}`,
+      flows,
+      ...ips.slice(0, 8), ips.length > 8 ? `… and ${ips.length - 8} more` : '',
+      'Click to open',
+    ].filter(Boolean).join('\n');
+  }
   if (n.kind === 'droop') return `${run.dst} not reached\n${pick}`;
   if (n.kind === 'seed') {
     const more = isMerged(n) ? `\n${n.members.length} flows had no reply here; double-click or use Expand in Details to show each` : n.group ? '\nDouble-click to collapse' : '';
     return `TTL ${n.ttl}: no reply${n.rate_limited ? ' (probably ICMP rate limiting)' : ''}\n${flows}${more}\n${pick}`;
   }
   const lines = [
-    `${n.ip}${n.kind === 'dest' ? ' (destination)' : ''}`,
+    `${n.ip}${n.kind === 'dest' ? ' (destination)' : ''}${n.isp ? ` · ${ispName(n.isp)}` : ''}`,
     `TTL ${n.ttls.join(', ')}${n.also_at && n.also_at.length ? ` (also seen at TTL ${n.also_at.join(', ')} on other flows)` : ''}`,
     `Latency min / avg / max: ${ms(n.rtt_min_ms)} / ${ms(n.rtt_avg_ms)} / ${ms(n.rtt_max_ms)} ms`,
     `Loss: ${pctOf(n)} (${n.received} of ${n.sent} answered)${n.rate_limited && n.received < n.sent ? ', probably ICMP rate limiting' : ''}`,
@@ -972,23 +1270,24 @@ function renderTable() {
       if (n.kind === 'dest') note = `destination · ${run.dest_reply || 'reply'}`;
       else if (n.rate_limited) note = 'probably rate limiting';
       if (j === 0 && ips.length > 1) note = [`ECMP ×${ips.length}`, note].filter(Boolean).join(' · ');
-      rows.push({ ids: [n.id], flows: n.flows, ttl: j === 0 ? ttl : '', ip: n.ip, nflows: `${n.flows.length}/${total}`, answered: `${n.received}/${n.sent}`, min: ms(n.rtt_min_ms), avg: ms(n.rtt_avg_ms), max: ms(n.rtt_max_ms), loss: pctOf(n), note, state: BUD[n.health] });
+      rows.push({ ids: [n.id], flows: n.flows, ttl: j === 0 ? ttl : '', ip: n.ip, net: n.isp ? ispName(n.isp) : '', nflows: `${n.flows.length}/${total}`, answered: `${n.received}/${n.sent}`, min: ms(n.rtt_min_ms), avg: ms(n.rtt_avg_ms), max: ms(n.rtt_max_ms), loss: pctOf(n), note, state: BUD[n.health] });
     });
     if (seeds.length) {
       const rl = seeds.some(s => s.rate_limited);
       const sent = seeds.reduce((a, s) => a + s.sent, 0);
-      rows.push({ ids: seeds.map(s => s.id), flows: seeds.flatMap(s => s.flows), ttl: ips.length ? '' : ttl, ip: 'no reply', nflows: `${seeds.length}/${total}`, answered: `0/${sent}`, min: '–', avg: '–', max: '–', loss: '100%', note: `${seeds.length} flow${seeds.length > 1 ? 's' : ''}${rl ? ' · probably rate limiting' : ''}`, state: rl ? 'warn' : 'off' });
+      rows.push({ ids: seeds.map(s => s.id), flows: seeds.flatMap(s => s.flows), ttl: ips.length ? '' : ttl, ip: 'no reply', net: '', nflows: `${seeds.length}/${total}`, answered: `0/${sent}`, min: '–', avg: '–', max: '–', loss: '100%', note: `${seeds.length} flow${seeds.length > 1 ? 's' : ''}${rl ? ' · probably rate limiting' : ''}`, state: rl ? 'warn' : 'off' });
     }
   }
-  tbl.innerHTML = `<caption style="caption-side:bottom;text-align:left;padding-top:8px;font-size:.8rem;color:var(--ink-soft)">RTT in ms. Flows = flows through the hop, of all ${total}. All flows combined${focus ? '; rows off the highlighted flows are faded' : ''}.</caption><thead><tr><th></th><th>TTL</th><th>Responder</th><th class="num">Flows</th><th class="num">Answered</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th><th class="num">Loss</th><th>Note</th></tr></thead><tbody></tbody>`;
+  tbl.innerHTML = `<caption style="caption-side:bottom;text-align:left;padding-top:8px;font-size:.8rem;color:var(--ink-soft)">RTT in ms. Flows = flows through the hop, of all ${total}. All flows combined${focus ? '; rows off the highlighted flows are faded' : ''}.</caption><thead><tr><th></th><th>TTL</th><th>Responder</th><th>Network</th><th class="num">Flows</th><th class="num">Answered</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th><th class="num">Loss</th><th>Note</th></tr></thead><tbody></tbody>`;
   const tb = tbl.querySelector('tbody');
   rows.forEach((r, i) => {
     const tr = document.createElement('tr');
     if (r.ids.includes(state.sel)) tr.className = 'sel';
     else if (focus && !r.flows.some(s => focus.has(s))) tr.className = 'faded';
-    tr.innerHTML = `<td></td><td class="num">${r.ttl}</td><td class="mono"></td><td class="num">${r.nflows}</td><td class="num">${r.answered}</td><td class="num">${r.min}</td><td class="num">${r.avg}</td><td class="num">${r.max}</td><td class="num">${r.loss}</td><td class="note"></td>`;
+    tr.innerHTML = `<td></td><td class="num">${r.ttl}</td><td class="mono"></td><td class="net"></td><td class="num">${r.nflows}</td><td class="num">${r.answered}</td><td class="num">${r.min}</td><td class="num">${r.avg}</td><td class="num">${r.max}</td><td class="num">${r.loss}</td><td class="note"></td>`;
     tr.children[2].textContent = r.ip;
-    tr.children[9].textContent = r.note;
+    tr.children[3].textContent = r.net;
+    tr.children[10].textContent = r.note;
     bud(el('svg', { viewBox: '0 0 16 26', class: 'mini', 'aria-hidden': 'true' }, tr.children[0]), 8, 8, r.state, .8, 500 + i);
     tr.addEventListener('click', () => { if (state.sel !== r.ids[0]) select(r.ids[0]); });
     tb.appendChild(tr);
@@ -1020,7 +1319,7 @@ function renderDetails() {
       <p class="say">${n.rate_limited ? 'Later hops on these flows answered, so this is probably ICMP rate limiting at a router, not a real drop.' : 'Nothing answered at this TTL. If later hops are also silent, the path may be broken here.'}${isMerged(n) ? ' These flows have the same router before and after this hop, so they are drawn as one seed; it may be one router or several.' : ''}</p>${btn}`;
     if (btn) $('seed-toggle').addEventListener('click', () => setExpanded([n.group || n.id], !n.group));
   } else {
-    box.innerHTML = `<h3>${esc(n.ip)}</h3><div class="sub">TTL ${n.ttls.join(', ')} · ${n.kind === 'dest' ? `destination · ${esc(run.dest_reply || 'reply')}` : 'router'}</div>
+    box.innerHTML = `<h3>${esc(n.ip)}</h3><div class="sub">TTL ${n.ttls.join(', ')} · ${n.kind === 'dest' ? `destination · ${esc(run.dest_reply || 'reply')}` : 'router'}${n.isp ? ` · ${esc(ispName(n.isp))}` : ''}</div>
       <dl>
         <dt>Answered</dt><dd>${n.received} of ${n.sent} probes</dd>
         <dt>Loss</dt><dd>${pctOf(n)}</dd>
@@ -1042,7 +1341,7 @@ function renderGuide() {
       [g => blossom(g, 32, 24, { label: '2/4', health: 'loss', answered: 2, sent: 6, s: .95, seed: 73 }), 'Faint petals', 'The share of probes this router didn\'t answer.'],
       [g => blossom(g, 32, 24, { label: '2/4', health: 'rl', answered: 4, sent: 6, rl: true, s: .95, seed: 74 }), 'Dashed orange petals', 'Lost probes, but later hops answered, so the router is probably rate limiting its ICMP replies. Usually harmless.'],
       [g => blossom(g, 32, 24, { label: '1', health: 'ok', answered: 3, sent: 3, s: .72, seed: 77 }), 'Small flower', 'A router with only a few of the flows (2 of 16 or fewer). Its latency is in the hover.'],
-      [g => bouquet(g, 32, 24, { count: 6, seed: 78 }), 'Bouquet', 'A wide hop: its busiest routers are shown and the rest are folded into "+6 more routers". Click it to show them.'],
+      [g => bouquet(g, 32, 24, { count: 6, seed: 78 }), 'Bouquet', 'A wide hop: its busiest routers are shown and the rest are folded into "+6 more", one bouquet per network (routers of different networks are never folded together). Click it to show them.'],
       [g => seed(g, 32, 22, 1, 74), 'Seed', 'No reply at this TTL. Flows with no reply between the same two routers share one seed (with a small +); select it and press Expand, or double-click, to see each flow.'],
       [g => bloom(g, 32, 15, .45, 75, { label: '4/4' }), 'Big flower', 'The destination answered (SYN-ACK = port open, RST = closed). The number = flows that reached it.'],
       [g => droop(g, 18, 6, .55, 76), 'Drooping flower', 'No flow reached the destination.'],

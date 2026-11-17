@@ -387,3 +387,22 @@ def test_port_map_and_retention_keeps_its_run(store):
         store.get_run(other)
     with pytest.raises(KeyError):
         store.set_port_map(999, pm, old_id)
+
+
+def test_list_runs_src_filter_and_list_sources(store):
+    def run(src, ts, port=443):
+        r = _result(dst="192.0.2.10", ts=ts)
+        r.src, r.dst_input, r.port = src, "example.test", port
+        return store.save_result(r)
+
+    a = run("198.51.100.7", "2026-10-20T10:00:00+00:00")
+    b = run("172.20.10.2", "2026-10-20T11:00:00+00:00")
+    c = run("198.51.100.7", "2026-10-20T09:00:00+00:00")
+    run("10.9.9.9", "2026-10-20T12:00:00+00:00", port=80)
+    assert [r["id"] for r in store.list_runs(src="198.51.100.7")] == [a, c]
+    assert [r["id"] for r in store.list_runs(src="172.20.10.2", port=443)] == [b]
+    assert store.list_sources("example.test", 443) == [
+        {"src": "172.20.10.2", "runs": 1, "last_started_at": "2026-10-20T11:00:00+00:00"},
+        {"src": "198.51.100.7", "runs": 2, "last_started_at": "2026-10-20T10:00:00+00:00"},
+    ]
+    assert store.list_sources("nothing.test", 443) == []

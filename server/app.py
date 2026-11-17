@@ -10,7 +10,8 @@ Endpoints:
     DELETE /v1/targets/{id}         delete a target and all its runs (needs --allow-edits)
     POST  /v1/targets/{id}/discover queue a full discovery (needs --allow-edits)
     DELETE /v1/runs?host=&port=     delete the runs of a host that isn't a target (needs --allow-edits)
-    GET   /v1/runs?host=&port=&limit=24   timeline entries, oldest first
+    GET   /v1/runs?host=&port=&limit=24   timeline entries, oldest first, plus
+                                    the target's latest full discovery run
     /v1/runs/{id}                   one run as ResultStore.get_run() returns it
     /v1/runs/{id}/graph?sport=      merged path graph with per-node stats
     /                               the UI (server/static/)
@@ -25,7 +26,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -39,6 +40,7 @@ from probe.targets import (
     normalize_max_flows, normalize_mode, normalize_name, normalize_port,
 )
 from server import views
+from server.asn import ASN_FILE_ENV, DEFAULT_ASN_FILE, AsnSource
 
 STATIC_DIR = Path(__file__).parent / "static"
 DB_URL_ENV = "PATHPROBE_DB_URL"  # same variable as pathprobe-scheduler
@@ -46,6 +48,9 @@ MAX_LIMIT = 200
 # Summaries fetched per run shown, so a port filter on top of the store's
 # dst filter still finds enough runs, plus older runs for path-change context.
 _LOOKBACK_RUNS = views.LOOKBACK + 4
+# Discovery requests checked for the latest finished one (newer ones may
+# be queued, running or failed).
+_DISCOVERY_LOOKBACK = 20
 
 
 class TargetIn(BaseModel):
@@ -65,7 +70,10 @@ def _field_error(status: int, field: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"message": message, "field": field})
 
 
-def create_app(store: ResultStore, allow_edits: bool = False, default_interval: int = DEFAULT_INTERVAL) -> FastAPI:
+def create_app(store: ResultStore, allow_edits: bool = False, default_interval: int = DEFAULT_INTERVAL,
+               asn: Optional[AsnSource] = None) -> FastAPI:
+    # Without a file only private / carrier NAT addresses get a network.
+    asn = asn or AsnSource(None)
     app = FastAPI(title="cute-netpath", version="0.1.0", docs_url="/docs", redoc_url=None)
 
     @app.middleware("http")
@@ -105,6 +113,8 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
             if t["managed"]:
                 last_req = store.list_discovery_requests(host=t["host"], port=t["port"], limit=1)
                 t["discovery"] = last_req[0] if last_req else None
+                found = _latest_discovery_run(store, t["host"], t["port"])
+                t["latest_discovery_run"] = {"id": found["id"], "started_at": found["started_at"]} if found else None
             last = store.list_runs(dst_input=t["host"], port=t["port"], limit=1)
             t["last_run"] = None
             if last:
@@ -225,15 +235,25 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
         host: Optional[str] = None,
         dst: Optional[str] = None,
         port: Optional[int] = None,
+        src: Optional[str] = None,
         limit: int = Query(24, ge=1, le=MAX_LIMIT),
     ):
         """host = the target's host as asked (hostname or IP); dst = the
-        resolved IP. Use host for targets."""
+        resolved IP. Use host for targets. src = only runs sent from this
+        source IP. With host and port, "sources" lists every source IP
+        that target's runs came from (whatever src is), newest first."""
         want = limit + _LOOKBACK_RUNS
-        summaries = store.list_runs(dst=dst, dst_input=host, port=port, limit=want)
+        summaries = store.list_runs(dst=dst, dst_input=host, port=port, src=src, limit=want)
         # One get_run per run: fine for a timeline of a few dozen runs.
         entries = views.timeline(store.get_run(s["id"]) for s in summaries)
-        return {"runs": entries[-limit:]}
+        out: Dict[str, Any] = {"runs": entries[-limit:]}
+        if host is not None and port is not None:
+            out["sources"] = store.list_sources(host, port)
+            # Quick runs push a discovery off the timeline within the
+            # hour, so the page gets the newest one separately (any source).
+            found = _latest_discovery_run(store, host, port)
+            out["latest_discovery"] = views.timeline([found])[0] if found else None
+        return out
 
     @app.get("/v1/runs/{run_id}")
     def get_run(run_id: int):
@@ -243,7 +263,7 @@ def create_app(store: ResultStore, allow_edits: bool = False, default_interval: 
     def get_graph(run_id: int, sport: Optional[int] = None):
         run = _get(store, run_id)
         try:
-            return views.run_graph(run, sport=sport)
+            return views.run_graph(run, sport=sport, isp=asn.lookup)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"run {run_id} has no flow with sport {sport}")
 
@@ -256,6 +276,20 @@ def _duplicate_message(store: ResultStore, host: str, port: int) -> str:
     if other is not None and not other["enabled"]:
         return f"{host}:{port} is already here but turned off. Switch it back on instead."
     return f"{host}:{port} is already a target."
+
+
+def _latest_discovery_run(store: ResultStore, host: str, port: int) -> Optional[Dict[str, Any]]:
+    """The run of the newest finished full discovery of host:port, or
+    None. Found through discovery_requests.run_id (runs have no mode
+    column); requests whose run was deleted or pruned are skipped."""
+    for req in store.list_discovery_requests(host=host, port=port, limit=_DISCOVERY_LOOKBACK):
+        if req["status"] != "done" or req.get("run_id") is None:
+            continue
+        try:
+            return store.get_run(req["run_id"])
+        except KeyError:
+            continue
+    return None
 
 
 def _get(store: ResultStore, run_id: int):
@@ -277,6 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-edits", action="store_true",
                    help="Let the UI add and change targets. There is no login: only use it on a "
                         "network where everyone who can reach the server may change targets.")
+    p.add_argument("--asn-file", metavar="PATH", default=None,
+                   help=f"iptoasn.com ip2asn-v4.tsv(.gz) file, to group hops by network (ISP). "
+                        f"Reloaded when it changes. Default: ${ASN_FILE_ENV}, else {DEFAULT_ASN_FILE}")
     p.add_argument("--default-interval", type=int, default=DEFAULT_INTERVAL,
                    help=f"Shown as the default interval in the UI; set it to the scheduler's --interval "
                         f"(default: {DEFAULT_INTERVAL})")
@@ -304,7 +341,8 @@ def main(argv=None, environ=os.environ) -> int:
     import uvicorn
 
     try:
-        app = create_app(store, allow_edits=args.allow_edits, default_interval=args.default_interval)
+        asn = AsnSource(args.asn_file or environ.get(ASN_FILE_ENV) or DEFAULT_ASN_FILE)
+        app = create_app(store, allow_edits=args.allow_edits, default_interval=args.default_interval, asn=asn)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
         store.close()

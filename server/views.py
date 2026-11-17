@@ -6,7 +6,7 @@ no database, no Scapy, so all of it is unit-testable on plain dicts.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 # probe.multipath.SOURCE_NODE_ID. Not imported: probe.multipath imports
 # the tracer and therefore Scapy, which the server doesn't need.
@@ -185,7 +185,8 @@ def _flow_keys(flow: Dict[str, Any]) -> List[Tuple[str, Optional[str], Dict[str,
     return out
 
 
-def run_graph(run: Dict[str, Any], sport: Optional[int] = None) -> Dict[str, Any]:
+def run_graph(run: Dict[str, Any], sport: Optional[int] = None,
+              isp: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
     """The path graph of one run, laid out per TTL, each node with stats.
 
     Built from the run's flows (see _flow_keys for node ids). Each edge
@@ -195,6 +196,10 @@ def run_graph(run: Dict[str, Any], sport: Optional[int] = None) -> Dict[str, Any
     decision 2), counting random-port flows only and always over the
     whole run. With sport, only that flow's edges and nodes are kept.
     Raises KeyError if sport isn't a flow of this run.
+
+    isp(ip) (server/asn.py) names the network each router and the
+    destination belong to: node "isp" = {"key", "asn", "name"} or None.
+    The page collapses consecutive hops of one network into one node.
     """
     result = run.get("result") or {}
     all_flows = result.get("flows", [])
@@ -267,6 +272,8 @@ def run_graph(run: Dict[str, Any], sport: Optional[int] = None) -> Dict[str, Any
         node["health"] = node_health(node)
         if node["kind"] == "hop":
             node["also_at"] = sorted(ip_ttls.get(node["ip"], set()) - set(node["ttls"]))
+        if node["kind"] in ("hop", "dest"):
+            node = {**node, "isp": isp(node["ip"]) if isp and node["ip"] else None}
         out_nodes.append(node)
 
     return {
@@ -316,11 +323,16 @@ def timeline(runs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     `runs` are full get_run() dicts in any order. Pass some older runs
     than you will show, so the oldest shown ones have history to be
     compared with.
+
+    A run is only compared with earlier runs from the same source IP:
+    a probe moved to another network (LAN -> hotspot) takes a different
+    path from its first hop on, which is not a path change.
     """
     ordered = sorted(runs, key=lambda r: (r["started_at"], r["id"]))
     out: List[Dict[str, Any]] = []
-    history: List[Set[Tuple[int, str]]] = []  # ip keys of previous probed runs
-    prev_dest_ttl: Optional[int] = None
+    # Per source IP: ip keys of previous probed runs, last hop count.
+    histories: Dict[Optional[str], List[Set[Tuple[int, str]]]] = {}
+    prev_dest_ttls: Dict[Optional[str], int] = {}
     for run in ordered:
         entry = run_meta(run)
         entry["new_hops"] = []
@@ -333,6 +345,8 @@ def timeline(runs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
         flows = (run.get("result") or {}).get("flows", [])
         keys = _ip_keys(run)
+        history = histories.setdefault(entry["src"], [])
+        prev_dest_ttl = prev_dest_ttls.get(entry["src"])
         seen = set().union(*history[-LOOKBACK:]) if history else set()
         if seen:
             entry["new_hops"] = [{"ttl": t, "ip": ip} for t, ip in sorted(keys - seen)]
@@ -365,7 +379,7 @@ def timeline(runs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             # Pinned ports no longer take their mapped paths.
             entry["status"], entry["label"] = WARN, "Reached · port map out of date"
         if entry["dest_ttl"] is not None:
-            prev_dest_ttl = entry["dest_ttl"]
+            prev_dest_ttls[entry["src"]] = entry["dest_ttl"]
         out.append(entry)
     return out
 

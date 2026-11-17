@@ -10,7 +10,7 @@ import datetime
 import json
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import create_engine, delete, insert, select, update
+from sqlalchemy import create_engine, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from probe.storage.base import DuplicateTargetError, ResultLike, StorageError
@@ -60,13 +60,18 @@ def _row_to_request(row) -> Dict[str, Any]:
 _TARGET_FIELDS = {"host", "port", "name", "enabled", "interval_s", "mode", "max_flows", "flows"}
 
 
+def _utc_iso(started) -> str:
+    if isinstance(started, str):  # SQLite returns MAX() of a datetime as text
+        started = datetime.datetime.fromisoformat(started)
+    if started.tzinfo is None:  # SQLite returns naive datetimes
+        started = started.replace(tzinfo=datetime.timezone.utc)
+    return started.astimezone(datetime.timezone.utc).isoformat()
+
+
 def _row_to_summary(row) -> Dict[str, Any]:
     d = dict(row._mapping)
     d.pop("raw_json", None)
-    started = d["started_at"]
-    if started.tzinfo is None:  # SQLite returns naive datetimes
-        started = started.replace(tzinfo=datetime.timezone.utc)
-    d["started_at"] = started.astimezone(datetime.timezone.utc).isoformat()
+    d["started_at"] = _utc_iso(d["started_at"])
     d["reached"] = bool(d["reached"])
     return d
 
@@ -134,6 +139,7 @@ class SQLStore:
         limit: int = 50,
         dst_input: Optional[str] = None,
         port: Optional[int] = None,
+        src: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         stmt = select(*_SUMMARY_COLUMNS).order_by(runs.c.started_at.desc(), runs.c.id.desc()).limit(limit)
         if dst is not None:
@@ -142,8 +148,19 @@ class SQLStore:
             stmt = stmt.where(runs.c.dst_input == dst_input)
         if port is not None:
             stmt = stmt.where(runs.c.port == port)
+        if src is not None:
+            stmt = stmt.where(runs.c.src == src)
         with self.engine.connect() as conn:
             return [_row_to_summary(r) for r in conn.execute(stmt)]
+
+    def list_sources(self, dst_input: str, port: int) -> List[Dict[str, Any]]:
+        last = func.max(runs.c.started_at)
+        stmt = (select(runs.c.src, func.count().label("runs"), last.label("last_started_at"))
+                .where(runs.c.dst_input == dst_input, runs.c.port == port)
+                .group_by(runs.c.src).order_by(last.desc(), runs.c.src))
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).all()
+        return [{"src": r.src, "runs": r.runs, "last_started_at": _utc_iso(r.last_started_at)} for r in rows]
 
     def get_run(self, run_id: int) -> Dict[str, Any]:
         with self.engine.connect() as conn:

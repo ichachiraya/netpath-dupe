@@ -43,6 +43,7 @@ class ResultStore(Protocol):
         limit: int = 50,
         dst_input: Optional[str] = None,
         port: Optional[int] = None,
+        src: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Run summaries (no hops, no raw result), newest first.
 
@@ -52,8 +53,15 @@ class ResultStore(Protocol):
 
         dst filters on the resolved destination IP, dst_input on the
         host as it was asked for (how a target's runs are found), port
-        on the destination port.
+        on the destination port, src on the probe's source IP.
         """
+        ...
+
+    def list_sources(self, dst_input: str, port: int) -> List[Dict[str, Any]]:
+        """The source IPs the runs of host-as-asked + port were sent
+        from, newest last run first: [{"src", "runs", "last_started_at"}].
+        A probe moved to another network (e.g. LAN -> hotspot) has runs
+        from more than one source."""
         ...
 
     def get_run(self, run_id: int) -> Dict[str, Any]:

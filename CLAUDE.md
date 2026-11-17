@@ -128,6 +128,13 @@ Notes for working on pathprobe. See README.md for usage.
     `server/README.md` "UI style".
   - "Path changed" is NOT "a new router appeared": random sports per
     run make the ECMP sample differ every run. See `server/README.md`.
+  - Networks: `server/asn.py` (offline iptoasn file, never per-IP
+    online lookups) adds `isp` per node in `/graph`; the page's
+    `ispFold` collapses each network into one node (click opens). See
+    `server/README.md` "Networks".
+  - Timeline comparisons (hop count, `new_hops`) are per source IP
+    (`runs.src`): the probe VM can move between networks (LAN `ens33`
+    / hotspot `ens38`). UI "From" filter shows only with 2+ sources.
 - **Managed targets:** targets live in the `targets` table, edited in
   the UI's Targets tab (`pathprobe-server --allow-edits`). Without
   `--target`, the scheduler is a `ManagedScheduler`: re-reads enabled

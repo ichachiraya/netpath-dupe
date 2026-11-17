@@ -261,3 +261,44 @@ def test_full_discovery_requests_from_the_api(editor, store):
 def test_discover_needs_edits(client, store):
     t = store.add_target("9.9.9.9", 443, mode="full")
     assert client.post(f"/v1/targets/{t['id']}/discover", json={}).status_code == 403
+
+
+def test_api_runs_sources_and_src_filter(client, store):
+    from tests.test_server import HOTSPOT
+    one = client.get("/v1/runs", params={"host": DST, "port": 443}).json()
+    assert [x["src"] for x in one["sources"]] == ["198.51.100.7"] and one["sources"][0]["runs"] == 3
+    store.save_result(result(20, src=HOTSPOT))
+    body = client.get("/v1/runs", params={"host": DST, "port": 443}).json()
+    assert [(x["src"], x["runs"]) for x in body["sources"]] == [(HOTSPOT, 1), ("198.51.100.7", 3)]
+    assert body["sources"][0]["last_started_at"].startswith("2026-11-09T10:20")
+    assert len(body["runs"]) == 4 and body["runs"][-1]["status"] == "ok"
+    hot = client.get("/v1/runs", params={"host": DST, "port": 443, "src": HOTSPOT}).json()
+    assert [r["src"] for r in hot["runs"]] == [HOTSPOT] and len(hot["sources"]) == 2
+    assert "sources" not in client.get("/v1/runs", params={"dst": DST}).json()
+
+
+def test_api_latest_full_discovery_run(client, store):
+    # Quick runs push a discovery off the timeline; the page still gets it.
+    host = {"host": DST, "port": 443}
+    assert client.get("/v1/runs", params=host).json()["latest_discovery"] is None
+    t = store.add_target(DST, 443, mode="full")
+    disc = result(1)
+    disc.mode = "full"
+    disc_id = store.save_result(disc)
+    old = store.add_discovery_request(DST, 443, target_id=t["id"])
+    store.update_discovery_request(old["id"], status="done", run_id=disc_id, message="complete")
+    # A newer request that failed, and one whose run is gone: both skipped.
+    failed = store.add_discovery_request(DST, 443, target_id=t["id"])
+    store.update_discovery_request(failed["id"], status="failed", message="boom")
+    gone = store.add_discovery_request(DST, 443, target_id=t["id"])
+    store.update_discovery_request(gone["id"], status="done", run_id=99999)
+    for m in range(30, 33):
+        store.save_result(result(m))
+    body = client.get("/v1/runs", params={**host, "limit": 2}).json()
+    assert disc_id not in [r["id"] for r in body["runs"]]
+    latest = body["latest_discovery"]
+    assert latest["id"] == disc_id and latest["mode"] == "full" and latest["src"] == "198.51.100.7"
+    listed = next(x for x in client.get("/v1/targets").json()["targets"] if x.get("id") == t["id"])
+    assert listed["latest_discovery_run"]["id"] == disc_id and listed["discovery"]["status"] == "done"
+    # Another port of the same host has no discovery.
+    assert client.get("/v1/runs", params={"host": DST, "port": 8443}).json()["latest_discovery"] is None

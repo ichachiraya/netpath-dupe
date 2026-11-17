@@ -88,6 +88,9 @@ const TargetsPage = (() => {
     } else if (d.status === 'running') txt = `Full discovery running · started ${ago(d.started_at)}`;
     else if (d.status === 'done') txt = `Full discovery ${ago(d.finished_at)} · ${esc(d.message || 'done')}${t.port_map_size ? ` · ${t.port_map_size} ports cover every path` : ''}`;
     else txt = `Full discovery failed: ${esc(d.message || 'unknown error')}`;
+    // The newest discovery that has a run: this one if done, else an older one.
+    const run = t.latest_discovery_run;
+    if (run) txt += ` · <button type="button" class="linkbtn open-disc" title="Run #${run.id}, ${esc(ago(run.started_at))}">${d.status === 'done' && d.run_id === run.id ? 'Open it' : 'Open the last one'}</button>`;
     return `<span class="t-sub disc-${d.status}">${txt}</span>`;
   }
 
@@ -126,6 +129,8 @@ const TargetsPage = (() => {
       return tr;
     }
     tr.querySelector('.del').addEventListener('click', () => { confirming = `t${t.id}`; $('t-msg').textContent = ''; render(); });
+    const openDisc = tr.querySelector('.open-disc');
+    if (openDisc) openDisc.addEventListener('click', () => openRuns(t, t.latest_discovery_run.id));
     tr.querySelector('.disc').addEventListener('click', async e => {
       e.currentTarget.disabled = true;
       try {

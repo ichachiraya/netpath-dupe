@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status: phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a, 4b and 4c built. Still to do: the real-path test of 4b/4c, the hotspot test for pinned ports, the demo, and 4d. Each later phase
+Status (2026-11-17): phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a, 4b and 4c built and committed. Since then: readable many-flows path view (e85ec11), optional route failover ens33 -> hotspot and sniffing on the current route's interface (95d8c2a, b6ef6f4), all committed; networks (ASN) in the path view, per-source timeline ("From" filter) and the latest-discovery link / lens bud built but **not committed yet** (tests: 280 passed, 27 skipped: PostgreSQL and Node UI tests need `PATHPROBE_TEST_PG_URL` / node). Still to do: the real-path test of 4b/4c, the hotspot test for pinned ports, the demo, 4d, and before/after run comparison. Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -166,7 +166,7 @@ from the last runs after a restart. Built in phase 2.
 | 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | **built 2026-11-09**; real-path test by the user pending | approved |
 | 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | **built 2026-11-09** (pinned ports off until the hotspot test) | approved |
 | 4d | Full-MDA fallback where MDA-Lite's assumptions fail. | 2-3 days | approval |
-| later | ASN per hop (IP → ASN, offline file, as in `server/README.md` TODO) in graph and hover; before/after comparison of two runs. Use case: verifying BGP changes (local-pref, MED, prepend). | | approval |
+| later | ASN per hop (IP → ASN, offline file; **built 2026-11-10**, see `server/README.md` "Networks") in graph and hover; before/after comparison of two runs. Use case: verifying BGP changes (local-pref, MED, prepend). | | approval |
 
 ### Quick (phase 2) details
 

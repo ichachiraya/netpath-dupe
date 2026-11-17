@@ -95,7 +95,8 @@ def test_daily_schedule_for_full_mode_targets(db):
     w.run(once=True)
     assert calls == ["dns.google"]
     assert w.schedule() == 0  # done less than a day ago
-    now[0] += datetime.timedelta(days=2)  # requested_at is the store's real clock
+    # requested_at is the store's real clock, not the fake one.
+    now[0] = datetime.datetime.now(UTC) + datetime.timedelta(days=2)
     assert w.schedule() == 1
 
 

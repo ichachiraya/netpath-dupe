@@ -15,6 +15,7 @@
      pot     probe offline              bud    timeline cell
      can     the probe itself           vine   hand-drawn link (guide)
      link    link between hops          bouquet  folded routers of a wide hop
+     lens    a full discovery run (timeline bud, "latest full discovery")
 */
 const NS = 'http://www.w3.org/2000/svg';
 function el(tag, attrs, parent) {
@@ -121,6 +122,13 @@ function bud(g, x, y, state = 'ok', s = 1, sd = 3) {
   if (state === 'off') { el('path', { d, class: 'f-off' }, g); el('path', { d, class: 'ink-off' }, g); }
   else inked(g, d, { ok: 'f-ok', warn: 'f-warn', loss: 'f-loss' }[state]);
 }
+// Magnifying glass: marks a full discovery run.
+function lens(g, x, y, s = 1, sd = 61) {
+  const r = rng(sd), R = 3.6 * s, c = [];
+  for (let k = 0; k < 9; k++) { const t = 2 * Math.PI * k / 9; c.push([x + R * Math.cos(t), y + R * Math.sin(t)]); }
+  inked(g, closedPath(wob(c, r, .25 * s)), 'f-water');
+  el('path', { d: openPath(wob([[x + R * .72, y + R * .72], [x + R * 1.4, y + R * 1.45], [x + R * 2.1, y + R * 2.15]], r, .2 * s)), class: 'ink lens-handle' }, g);
+}
 function stemWithLeaves(g, x, y, h, s, r) {
   el('path', { d: openPath(wob([[x, y], [x + 1.5, y + h * .35], [x - 1, y + h * .7], [x + .5, y + h]], r, .6)), class: 'ink' }, g);
   inked(g, closedPath(petalPts(x, y + h * .55, -.5, 0, 13 * s, 6 * s, r, .4)), 'f-leaf');
@@ -215,6 +223,17 @@ function bouquet(g, x, y, { count = 0, health = 'ok', seed: sd = 1 } = {}) {
   for (const [dx, dy, k] of [[-13, -5, 1], [13, -5, 2], [0, 10, 3]]) blossom(g, x + dx, y + dy, { label: '', health, s: .5, seed: sd + k });
   el('circle', { cx: x, cy: y + 1, r: 11, class: 'grp-badge' }, g);
   el('text', { x, y: y + 5, 'text-anchor': 'middle', class: 'count' }, g).textContent = `+${count}`;
+}
+// A network (ISP) folded into one node: a planter with a few small
+// flowers (up to 4, one per router) in the network's worst health.
+function bed(g, x, y, { count = 0, health = 'ok', seed: sd = 1 } = {}) {
+  const r = rng(sd), w = 76, h = 26, top = y - 2;
+  const box = [[x - w / 2, top], [x + w / 2, top], [x + w / 2 - 6, top + h], [x - w / 2 + 6, top + h]];
+  const k = Math.min(Math.max(count, 1), 4);
+  for (let i = 0; i < k; i++) blossom(g, x - (k - 1) * 8.5 + i * 17, top - 6 + (i % 2) * 3, { label: '', health, s: .45, seed: sd + i });
+  inked(g, closedPath(subdiv(wob(box, r, .7), true, 2)), 'f-bed');
+  el('path', { d: openPath(wob([[x - w / 2 + 3, top + 6], [x + w / 2 - 3, top + 6]], r, .5)), class: 'ink-thin' }, g);
+  el('text', { x, y: top + 20, 'text-anchor': 'middle', class: 'count' }, g).textContent = String(count);
 }
 function text(g, x, y, str, cls = 'lbl', anchor = 'middle') {
   const t = el('text', { x, y, 'text-anchor': anchor, class: cls }, g);

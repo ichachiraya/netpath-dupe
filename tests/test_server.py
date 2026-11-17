@@ -33,10 +33,10 @@ def flow(sport, hops, reached=True):
                       reached_destination=reached, dest_reply_type="dest_synack" if reached else None)
 
 
-def result(minutes=0, flows=None, status="ok", reason=None, dst=DST, port=443):
+def result(minutes=0, flows=None, status="ok", reason=None, dst=DST, port=443, src="198.51.100.7"):
     flows = flows if flows is not None else default_flows()
     return TraceResult(
-        timestamp=(T0 + datetime.timedelta(minutes=minutes)).isoformat(), src="198.51.100.7",
+        timestamp=(T0 + datetime.timedelta(minutes=minutes)).isoformat(), src=src,
         dst=dst, dst_input=dst, port=port, flows=flows, graph=build_graph(flows) if flows else PathGraph(),
         probes_per_hop=3, max_ttl=30, probe_status=status, probe_status_reason=reason,
     )
@@ -240,3 +240,26 @@ def test_targets_lists_table_then_hosts_with_only_runs():
     ]
     t = views.targets(rows, s)
     assert [(x["host"], x["managed"]) for x in t] == [("8.8.8.8", True), ("1.1.1.1", False), ("example.com", False)]
+
+
+HOTSPOT = "172.20.10.2"
+
+
+def test_timeline_compares_runs_only_with_the_same_source(store):
+    # LAN, then the probe moves to a hotspot (longer path, other routers),
+    # then back to the LAN. Neither switch is a path change or new hops.
+    mobile = [flow(40000, [hop(1, "172.20.10.1"), hop(2, "10.64.0.1"), hop(3, "10.64.1.1"), hop(4, DST)])]
+    runs = [
+        as_run(store, result(0)),
+        as_run(store, result(5, flows=mobile, src=HOTSPOT)),
+        as_run(store, result(10, flows=mobile, src=HOTSPOT)),
+        as_run(store, result(15)),
+        as_run(store, result(20, flows=[flow(40000, [hop(1, "172.20.10.1"), hop(2, "10.64.0.1"), hop(3, DST)])],
+                          src=HOTSPOT)),
+    ]
+    tl = views.timeline(runs)
+    assert [e["status"] for e in tl] == ["ok", "ok", "ok", "ok", "warn"]
+    assert [e["new_hops"] for e in tl[:4]] == [[], [], [], []]
+    # A real change within the hotspot's own runs is still caught.
+    assert tl[4]["label"] == "Reached · path length changed" and tl[4]["prev_dest_ttl"] == 4
+    assert [e["src"] for e in tl] == ["198.51.100.7", HOTSPOT, HOTSPOT, "198.51.100.7", HOTSPOT]
