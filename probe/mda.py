@@ -331,6 +331,16 @@ def _non_uniform(res: DiscoveryResult, ttl: int) -> bool:
     return len(outs) > 1 or len(ins) > 1
 
 
+def early_reasons_text(res: DiscoveryResult) -> str:
+    """The stopped-early reasons, each with the TTLs it was seen at when
+    known: "meshed at TTL 10, 11; non_uniform at TTL 11; probe_cap"."""
+    parts = []
+    for reason in res.stopped_early:
+        ttls = sorted(res.flagged_ttls.get(reason, []))
+        parts.append(f"{reason} at TTL {', '.join(map(str, ttls))}" if ttls else reason)
+    return "; ".join(parts)
+
+
 def covering_flows(res: DiscoveryResult) -> List[int]:
     """A small set of flows that together cross every discovered link
     (greedy set cover). Phase 4c pins these source ports, so normal

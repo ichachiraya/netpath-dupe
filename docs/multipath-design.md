@@ -5,7 +5,7 @@ number of flows, and show how traffic splits across links (like
 SolarWinds NetPath). Probes stay TCP SYNs to the target's real port;
 only the source port differs between flows.
 
-Status (2026-11-17): phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a, 4b and 4c built and committed. Since then: readable many-flows path view (e85ec11), optional route failover ens33 -> hotspot and sniffing on the current route's interface (95d8c2a, b6ef6f4), all committed; networks (ASN) in the path view, per-source timeline ("From" filter) and the latest-discovery link / lens bud built but **not committed yet** (tests: 280 passed, 27 skipped: PostgreSQL and Node UI tests need `PATHPROBE_TEST_PG_URL` / node). Still to do: the real-path test of 4b/4c, the hotspot test for pinned ports, the demo, 4d, and before/after run comparison. Each later phase
+Status (2026-11-17): phases 0-3 built; phase 4 approved 2026-11-09 (the demo of 0-3 on production is still to do); 4a, 4b and 4c built and committed. Since then: readable many-flows path view (e85ec11), optional route failover ens33 -> hotspot and sniffing on the current route's interface (95d8c2a, b6ef6f4), all committed; networks (ASN) in the path view, per-source timeline ("From" filter) and the latest-discovery link / lens bud built but **not committed yet** (tests: 280 passed, 27 skipped: PostgreSQL and Node UI tests need `PATHPROBE_TEST_PG_URL` / node). 4b passed its first real-path test 2026-11-17 (see "First real-path test"). 4c passed from the UI the same day. Still to do: the hotspot test for pinned ports, the demo, 4d, and before/after run comparison. Each later phase
 starts only after the user approves it; phase 4 after a demo of
 phases 0-3.
 
@@ -163,8 +163,8 @@ from the last runs after a restart. Built in phase 2.
 | 3 | Fixed flows: flows field + hint. Schema already there from phase 2. | **built 2026-11-09** | approved |
 | — | **Demo of phases 0-3.** | | demo |
 | 4a | Pure MDA-Lite module, tested against a simulated network; stopping points checked in tests (see "MDA notes"). | **built 2026-11-09** | approved |
-| 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | **built 2026-11-09**; real-path test by the user pending | approved |
-| 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | **built 2026-11-09** (pinned ports off until the hotspot test) | approved |
+| 4b | Tracer batch-probing primitive (many (sport, TTL) pairs per batch, matching keyed by sport, resends), tested on real paths. | **built 2026-11-09**; real-path test passed 2026-11-17 (stopped early: meshed, non_uniform) | approved |
+| 4c | Discovery worker (own process, port range 20000-32767), request table, "Run full discovery" button (and run once right after a target is created in this mode), caps per hop / per run / time budget, "stopped early" status, saved port map, normal runs reusing pinned ports (after the hotspot test), staleness check → "port map out of date — run full discovery again". | **built 2026-11-09**; real-path test from the UI passed 2026-11-17 (pinned ports off until the hotspot test) | approved |
 | 4d | Full-MDA fallback where MDA-Lite's assumptions fail. | 2-3 days | approval |
 | later | ASN per hop (IP → ASN, offline file; **built 2026-11-10**, see `server/README.md` "Networks") in graph and hover; before/after comparison of two runs. Use case: verifying BGP changes (local-pref, MED, prepend). | | approval |
 
@@ -277,6 +277,39 @@ results from the first minutes.
   local network check, rate limit), `pathprobe DST --full` prints
   routers per TTL, links, probes, time, "complete" or "stopped early",
   and the source ports that cover every link. Not saved yet (4c).
+  "Stopped early" names the TTLs of meshed / non_uniform
+  (`mda.early_reasons_text`).
+
+### First real-path test (user, 2026-11-17)
+
+`pathprobe 8.8.8.8 --full` (port 443) from the iPhone hotspot
+(src `172.20.10.2`): **passed**. Reached 8.8.8.8 at TTL 12; 637
+probes, 180 flows, 48.4 s, at 20 pps (caps 5000 probes / 20 min not
+hit). 71 links. Routers per TTL: 1, *, 2, 1, *, 2, 4, 2, 2, 8, 16,
+dest (TTL 2 and 5 never answer: carrier routers without ICMP; traced
+through). No "only hop 1 answers": a fixed ISN per port passes the
+hotspot's NAT. 36 source ports cover every link.
+
+Result "stopped early (meshed, non_uniform)": MDA-Lite's checks failed
+somewhere in TTL 7-11; which TTLs wasn't printed then.
+
+Rerun the same day with the TTLs printed: the same routers at every
+TTL (new random ports, so the result is repeatable), 72 links, 651
+probes, 52.2 s, "stopped early (meshed at TTL 10, 11; non_uniform at
+TTL 10, 11)". Both are inside Google (entered at TTL 9:
+142.251.204.204 / 74.125.49.70). Carrier and handoff (TTL 1-9) passed
+MDA-Lite's checks. Recommendation (awaiting the user's decision): defer
+4d; what it would add is extra links inside the destination's network,
+not on our side of the handoff.
+
+4c from the UI (user, 2026-11-17, Discover on 8.8.8.8:443, installed
+`pathprobe-discovery` service): **passed**. Request 2 queued -> done in
+52 s; run 1328, 39 routers, 77 links, 646 probes, "stopped early:
+meshed, non_uniform"; same routers per TTL as the CLI runs; Targets
+tab shows done + port map time; `/v1/runs` gives it as
+`latest_discovery`. Not exercised: the scheduler skipping the IP while
+the worker probes it (no 8.8.8.8 run was due in those 52 s), restart
+mid-discovery, pinned ports (off until the hotspot test).
 
 ## 4c as built
 

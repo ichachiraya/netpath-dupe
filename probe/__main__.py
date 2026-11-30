@@ -94,7 +94,7 @@ def _print_text(result: TraceResult) -> None:
 
 
 def _full_discovery(args) -> None:
-    from probe.mda import covering_flows
+    from probe.mda import covering_flows, early_reasons_text
     from probe.runner import DiscoveryOptions, run_discovery
 
     opts = DiscoveryOptions(max_ttl=args.max_ttl, timeout=args.timeout, delay=args.delay, max_pps=args.max_pps)
@@ -117,7 +117,7 @@ def _full_discovery(args) -> None:
     print("reached the destination" + (f" at TTL {res.dest_ttl}" if res.dest_ttl else "") if res.reached
           else "did not reach the destination")
     if res.stopped_early:
-        print(f"stopped early ({', '.join(res.stopped_early)}): there may be more paths")
+        print(f"stopped early ({early_reasons_text(res)}): there may be more paths")
     else:
         print("complete: 95% sure every path was found")
     ports = sorted(prober.flow(f).sport for f in covering_flows(res))

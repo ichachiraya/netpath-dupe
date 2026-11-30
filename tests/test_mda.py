@@ -204,3 +204,11 @@ def test_a_silent_hop_is_crossed_so_the_path_stays_connected():
     for u in res.vertices[3]:
         assert any(res.replies.get((f, 3)) == u and (f, 4) in res.replies and res.replies.get((f, 5))
                    for (f, t) in res.replies if t == 3), u
+
+
+def test_early_reasons_text_names_the_ttls():
+    res = mda.DiscoveryResult(dst_ip=D)
+    assert mda.early_reasons_text(res) == ""
+    res.stopped_early = [mda.EARLY_MESHED, mda.EARLY_NON_UNIFORM, mda.EARLY_PROBE_CAP]
+    res.flagged_ttls = {mda.EARLY_MESHED: [11, 10], mda.EARLY_NON_UNIFORM: [11]}
+    assert mda.early_reasons_text(res) == "meshed at TTL 10, 11; non_uniform at TTL 11; probe_cap"
